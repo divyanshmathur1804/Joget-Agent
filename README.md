@@ -33,6 +33,16 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+## Run the agent
+
+Copy `env.example` to `.env`, fill it in, then:
+
+```bash
+python agent.py
+```
+
+Type a task. The agent reads the app and prepares the change, shows you the diff, and saves only if you type `yes`. It saves nothing unless `JOGET_ALLOW_WRITE=true`.
+
 ## Connect to Claude desktop
 
 Add this under `mcpServers` in the Claude desktop config. See `env.example` for all settings.
