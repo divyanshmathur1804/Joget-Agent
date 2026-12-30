@@ -7,6 +7,8 @@ Config comes from environment variables only, never from chat:
   JOGET_VERIFY_TLS   "true" (default) or "false" for self-signed dev servers
   JOGET_ALLOW_WRITE  "true" to enable apply_change (default: off, read-only)
   JOGET_BACKUP_DIR   where backups and the audit log go (default ~/.joget-mcp/backups)
+  JOGET_PROJECT_ID   optional name for this connection. Each project gets its own
+                     backups and audit log. Run one server process per project.
 
 Writes are two steps: a preview_* tool shows a diff and returns a change id; apply_change
 re-checks that nothing changed, writes a backup, saves, and reads the form back to verify.
@@ -39,7 +41,11 @@ USERNAME = os.environ.get("JOGET_USERNAME", "")
 PASSWORD = os.environ.get("JOGET_PASSWORD", "")
 VERIFY_TLS = os.environ.get("JOGET_VERIFY_TLS", "true").lower() != "false"
 ALLOW_WRITE = os.environ.get("JOGET_ALLOW_WRITE", "false").lower() == "true"
-BACKUP_DIR = Path(os.environ.get("JOGET_BACKUP_DIR", str(Path.home() / ".joget-mcp" / "backups")))
+PROJECT_ID = os.environ.get("JOGET_PROJECT_ID", "").strip()
+if PROJECT_ID and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", PROJECT_ID):
+    raise SystemExit("JOGET_PROJECT_ID may only use letters, numbers, _ and - (max 64).")
+_BACKUP_ROOT = Path(os.environ.get("JOGET_BACKUP_DIR", str(Path.home() / ".joget-mcp" / "backups")))
+BACKUP_DIR = _BACKUP_ROOT / "_projects" / PROJECT_ID if PROJECT_ID else _BACKUP_ROOT
 PENDING_TTL_SECONDS = 30 * 60
 
 # Confirmed on a DX 9 self-hosted server: apps, versions, forms, datalist/list,
@@ -220,6 +226,7 @@ def joget_server_info() -> str:
     """Show how this server is configured (no secrets)."""
     return json.dumps(
         {
+            "project": PROJECT_ID or "default",
             "base_url": BASE_URL,
             "username_set": bool(USERNAME),
             "password_set": bool(PASSWORD),
@@ -389,9 +396,17 @@ def _check_datalist(new: Any, datalist_id: str, base: dict) -> list[str]:
     return warnings
 
 
+def _check_name(value: str) -> None:
+    """Ids become folder and file names for backups, so they must not be able to leave them."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", value) or value in (".", "..", "_projects"):
+        raise RuntimeError(f"Invalid id or version: {value!r}")
+
+
 def _register_change(
     app_id: str, version: str, item_id: str, base: dict, new: dict, note: str, kind: str = "form"
 ) -> str:
+    for value in (app_id, version, item_id):
+        _check_name(value)
     now = time.time()
     for key in [k for k, v in _pending.items() if now - v["created"] > PENDING_TTL_SECONDS]:
         del _pending[key]
@@ -602,7 +617,7 @@ def _post_save(kind: str, app_id: str, version: str, item_id: str, defn: dict) -
 
 def _audit(entry: dict) -> None:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    entry = {"time": datetime.now().isoformat(timespec="seconds"), "user": USERNAME, **entry}
+    entry = {"time": datetime.now().isoformat(timespec="seconds"), "user": USERNAME, "project": PROJECT_ID or "default", **entry}
     with open(BACKUP_DIR / "audit.jsonl", "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry) + "\n")
 
@@ -685,7 +700,8 @@ def preview_restore_backup(backup_file: str) -> str:
     """Preview restoring a form or datalist from a backup (name from list_backups). Writes
     nothing; apply with apply_change."""
     path = (BACKUP_DIR / backup_file).resolve()
-    if not path.is_file() or BACKUP_DIR.resolve() not in path.parents:
+    # Exactly <this project>/<app>/<file>, so one project cannot read another's backups.
+    if not path.is_file() or path.parent.parent != BACKUP_DIR.resolve():
         raise RuntimeError("Backup not found inside the backup folder.")
     m = re.match(r"^(?P<stem>.+)__v(?P<version>[^_]+)__\d{8}-\d{6}(?:-\d+)?\.json$", path.name)
     if not m:

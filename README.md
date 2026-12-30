@@ -22,6 +22,10 @@ Lets an AI assistant read a Joget DX app and make guarded changes to forms and d
 
 Tested against Joget DX 9 forms. Datalist and userview reading is less tested.
 
+## Several projects
+
+Run one server process per project, each with its own URL, login and `JOGET_PROJECT_ID`. Backups and the audit log are then kept apart under `_projects/<id>/`.
+
 ## Setup
 
 ```bash
@@ -51,3 +55,9 @@ Add this under `mcpServers` in the Claude desktop config. See `env.example` for 
 ```
 
 The server runs over stdio only.
+
+## Tests
+
+```bash
+python -m unittest discover tests
+```
