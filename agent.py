@@ -104,19 +104,25 @@ class Approvals:
         preview = self.previews.get(tool_input.get("change_id", ""))
         if preview is None:
             return PermissionResultDeny(message="No diff was recorded for this id. Run the preview again.")
-        self.show("\n" + "=" * 70 + "\n" + clean(preview) + "\n" + "=" * 70)
-        if "more diff lines not shown" in preview:
-            self.show("WARNING: the diff is cut off. You are not seeing the whole change.")
-        answer = await asyncio.to_thread(self.ask, "Save this change to Joget? Type yes: ")
-        if answer.strip().lower() == "yes":
+        if await self.confirm(clean(preview)):
             return PermissionResultAllow()
         return PermissionResultDeny(message="The user declined this change.")
 
+    async def confirm(self, preview: str) -> bool:
+        """Ask in the terminal. web.py overrides this to ask in the browser."""
+        self.show("\n" + "=" * 70 + "\n" + preview + "\n" + "=" * 70)
+        if "more diff lines not shown" in preview:
+            self.show("WARNING: the diff is cut off. You are not seeing the whole change.")
+        answer = await asyncio.to_thread(self.ask, "Save this change to Joget? Type yes: ")
+        return answer.strip().lower() == "yes"
 
-def load_settings(path: Path = HERE / ".env") -> dict[str, str]:
+
+def load_settings(
+    path: Path = HERE / ".env",
+    required=("ANTHROPIC_API_KEY", "JOGET_BASE_URL", "JOGET_USERNAME", "JOGET_PASSWORD"),
+) -> dict[str, str]:
     values = {k: v.strip() for k, v in dotenv_values(path).items() if v}
-    missing = [k for k in ("ANTHROPIC_API_KEY", "JOGET_BASE_URL", "JOGET_USERNAME", "JOGET_PASSWORD")
-               if not values.get(k)]
+    missing = [k for k in required if not values.get(k)]
     if missing:
         raise SystemExit(f"Add these to {path}: {', '.join(missing)}")
     return values

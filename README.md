@@ -43,6 +43,14 @@ python agent.py
 
 Type a task. The agent reads the app and prepares the change, shows you the diff, and saves only if you type `yes`. It saves nothing unless `JOGET_ALLOW_WRITE=true`.
 
+## Web page
+
+```bash
+python web.py
+```
+
+Open http://127.0.0.1:8000, enter the Joget URL and login, then describe a change. Each save needs a click. The login is kept in memory only. There are no user accounts yet, so keep it on your own computer.
+
 ## Connect to Claude desktop
 
 Add this under `mcpServers` in the Claude desktop config. See `env.example` for all settings.
