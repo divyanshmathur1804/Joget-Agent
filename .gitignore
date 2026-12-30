@@ -1,0 +1,18 @@
+# Secrets
+.env
+.env.*
+
+# Local environment and editor
+.venv/
+__pycache__/
+*.pyc
+.vscode/
+.DS_Store
+
+# Joget backups and audit log (contain app definitions)
+backups/
+audit.jsonl
+
+# Local copies and unrelated project code
+*.bak
+*.java

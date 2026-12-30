@@ -1,0 +1,703 @@
+"""Joget MCP server (reads, plus guarded form writes).
+
+Config comes from environment variables only, never from chat:
+  JOGET_BASE_URL     e.g. https://your-server/jw   (no trailing slash)
+  JOGET_USERNAME     a dedicated admin user for this server
+  JOGET_PASSWORD
+  JOGET_VERIFY_TLS   "true" (default) or "false" for self-signed dev servers
+  JOGET_ALLOW_WRITE  "true" to enable apply_change (default: off, read-only)
+  JOGET_BACKUP_DIR   where backups and the audit log go (default ~/.joget-mcp/backups)
+
+Writes are two steps: a preview_* tool shows a diff and returns a change id; apply_change
+re-checks that nothing changed, writes a backup, saves, and reads the form back to verify.
+
+Definitions (form / datalist / userview JSON) are read from the builder page itself:
+the page embeds the definition, HTML-escaped, in <textarea id="cbuilder-json">.
+Confirmed for forms on a DX 9 server. Datalist and userview builders are assumed to
+use the same mechanism and report a clear error if they do not.
+"""
+import copy
+import difflib
+import html
+import json
+import os
+import re
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("joget")
+
+BASE_URL = os.environ.get("JOGET_BASE_URL", "").rstrip("/")
+USERNAME = os.environ.get("JOGET_USERNAME", "")
+PASSWORD = os.environ.get("JOGET_PASSWORD", "")
+VERIFY_TLS = os.environ.get("JOGET_VERIFY_TLS", "true").lower() != "false"
+ALLOW_WRITE = os.environ.get("JOGET_ALLOW_WRITE", "false").lower() == "true"
+BACKUP_DIR = Path(os.environ.get("JOGET_BACKUP_DIR", str(Path.home() / ".joget-mcp" / "backups")))
+PENDING_TTL_SECONDS = 30 * 60
+
+# Confirmed on a DX 9 self-hosted server: apps, versions, forms, datalist/list,
+# userview/list, and the form builder page. Note: when a list has exactly one item,
+# Joget returns "data" as a single object instead of an array.
+PATHS = {
+    "apps": "web/json/console/app/list",
+    "versions": "web/json/console/app/{app_id}/version/list",
+    "forms": "web/json/console/app/{app_id}/{version}/forms",
+    "datalists": "web/json/console/app/{app_id}/{version}/datalist/list",
+    "userviews": "web/json/console/app/{app_id}/{version}/userview/list",
+    "form_columns": "web/json/app/{app_id}/{version}/form/{form_id}/columns",
+    # Builder pages (definition is embedded in the page). Datalist/userview untested.
+    "form_page": "web/console/app/{app_id}/{version}/form/builder/{item_id}",
+    "datalist_page": "web/console/app/{app_id}/{version}/datalist/builder/{item_id}",
+    "userview_page": "web/console/app/{app_id}/{version}/userview/builder/{item_id}",
+    # Plain JSON definition endpoints (confirmed for form and datalist; userview unverified,
+    # falls back to the builder page if it does not answer).
+    "form_json": "web/json/console/app/{app_id}/{version}/form/{item_id}/json",
+    "datalist_json": "web/json/console/app/{app_id}/{version}/datalist/{item_id}/json",
+    "userview_json": "web/json/console/app/{app_id}/{version}/userview/{item_id}/json",
+    # Confirmed: multipart upload, one part "jsonFile", Basic auth, no CSRF token needed.
+    "form_save": "web/fbuilder/app/{app_id}/{version}/form/{item_id}/save",
+    # Confirmed: same multipart "jsonFile" upload; reply is {"data": "...", "success": true}.
+    "datalist_save": "web/console/app/{app_id}/{version}/datalist/builderSave/{item_id}",
+}
+
+FORM_CLASS = "org.joget.apps.form.model.Form"
+
+
+def _request(path: str, query: dict | None = None) -> httpx.Response:
+    if not BASE_URL or not USERNAME:
+        raise RuntimeError("Set JOGET_BASE_URL, JOGET_USERNAME and JOGET_PASSWORD in the environment.")
+    url = f"{BASE_URL}/{path.lstrip('/')}"
+    with httpx.Client(
+        auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=60, follow_redirects=False
+    ) as client:
+        r = client.get(url, params=query or {})
+    if 300 <= r.status_code < 400:
+        raise RuntimeError(
+            f"Joget redirected GET {path} (HTTP {r.status_code}); the credentials were probably not accepted."
+        )
+    if r.status_code >= 400:
+        raise RuntimeError(f"Joget returned HTTP {r.status_code} for GET {path}: {r.text[:500]}")
+    return r
+
+
+def _get(path: str, query: dict | None = None) -> str:
+    r = _request(path, query)
+    try:
+        return json.dumps(r.json(), indent=2)
+    except ValueError:
+        return r.text
+
+
+def _fmt(key: str, **kw) -> str:
+    return PATHS[key].format(**kw)
+
+
+# ---- definition extraction -------------------------------------------------
+
+_TEXTAREA = re.compile(
+    r'<textarea[^>]*\bid="cbuilder-json"[^>]*>(.*?)</textarea>', re.DOTALL | re.IGNORECASE
+)
+
+
+def extract_definition(page_html: str) -> dict:
+    """Pull the builder's JSON definition out of a builder page."""
+    m = _TEXTAREA.search(page_html)
+    if not m:
+        raise RuntimeError(
+            'Could not find <textarea id="cbuilder-json"> in the builder page. '
+            "This builder may load its definition differently."
+        )
+    try:
+        return json.loads(html.unescape(m.group(1)).strip())
+    except ValueError as exc:
+        raise RuntimeError(f"Found the definition textarea but it is not valid JSON: {exc}")
+
+
+def _label(props: dict) -> str | None:
+    for key in ("label", "name", "id"):
+        v = props.get(key)
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
+def _walk_elements(elements, out: list) -> None:
+    for el in elements or []:
+        if not isinstance(el, dict):
+            continue
+        props = el.get("properties") or {}
+        out.append(
+            {
+                "id": props.get("id"),
+                "label": props.get("label"),
+                "type": str(el.get("className", "")).rsplit(".", 1)[-1],
+            }
+        )
+        _walk_elements(el.get("elements"), out)
+
+
+def summarize_definition(defn: dict) -> dict:
+    """Compact overview: scalars, list counts with item names, nested element ids."""
+    out: dict = {}
+    for key, val in defn.items():
+        if key == "elements":
+            continue
+        if isinstance(val, (str, int, float, bool)) or val is None:
+            out[key] = val[:200] if isinstance(val, str) else val
+        elif isinstance(val, list):
+            items = []
+            for item in val[:50]:
+                if isinstance(item, dict):
+                    items.append(_label(item) or _label(item.get("properties") or {}))
+                else:
+                    items.append(str(item)[:80])
+            out[key] = {"count": len(val), "items": items}
+        elif isinstance(val, dict):
+            out[key] = {"keys": list(val.keys())[:30]}
+    props = defn.get("properties")
+    if isinstance(props, dict):
+        out["properties"] = {
+            k: (v[:120] if isinstance(v, str) else "...") for k, v in props.items() if isinstance(v, (str, int, bool))
+        }
+    if "elements" in defn:
+        flat: list = []
+        _walk_elements(defn["elements"], flat)
+        out["element_count"] = len(flat)
+        out["elements"] = flat
+    return out
+
+
+def find_element(defn: dict, element_id: str) -> dict | None:
+    for el in defn.get("elements") or []:
+        if not isinstance(el, dict):
+            continue
+        if (el.get("properties") or {}).get("id") == element_id:
+            return el
+        found = find_element(el, element_id)
+        if found:
+            return found
+    return None
+
+
+def _load_definition(kind: str, app_id: str, version: str, item_id: str) -> dict:
+    """Load a definition: the plain /json endpoint first, the builder page as a fallback."""
+    json_key = kind.replace("_page", "_json")
+    if json_key in PATHS:
+        try:
+            data = _request(_fmt(json_key, app_id=app_id, version=version, item_id=item_id)).json()
+            if isinstance(data, dict) and ("className" in data or "id" in data):
+                return data
+        except (RuntimeError, ValueError):
+            pass
+    page = _request(_fmt(kind, app_id=app_id, version=version, item_id=item_id)).text
+    return extract_definition(page)
+
+
+def _render(defn: dict, summary: bool, max_chars: int) -> str:
+    if summary:
+        return json.dumps(summarize_definition(defn), indent=2)
+    text = json.dumps(defn, separators=(",", ":"))
+    if len(text) > max_chars:
+        raise RuntimeError(
+            f"Definition is {len(text)} characters, over max_chars={max_chars}. "
+            "Use summary=true, get_form_element for one element, or raise max_chars."
+        )
+    return text
+
+
+# ---- tools -----------------------------------------------------------------
+
+
+@mcp.tool()
+def joget_server_info() -> str:
+    """Show how this server is configured (no secrets)."""
+    return json.dumps(
+        {
+            "base_url": BASE_URL,
+            "username_set": bool(USERNAME),
+            "password_set": bool(PASSWORD),
+            "verify_tls": VERIFY_TLS,
+            "mode": "read-write (forms, datalists)" if ALLOW_WRITE else "read-only",
+            "backup_dir": str(BACKUP_DIR),
+            "pending_changes": len(_pending),
+        },
+        indent=2,
+    )
+
+
+@mcp.tool()
+def list_apps() -> str:
+    """List all Joget apps."""
+    return _get(PATHS["apps"])
+
+
+@mcp.tool()
+def list_app_versions(app_id: str) -> str:
+    """List all versions of an app."""
+    return _get(_fmt("versions", app_id=app_id))
+
+
+@mcp.tool()
+def list_forms(app_id: str, version: str, rows: int = 200) -> str:
+    """List forms in an app version (each entry includes its table name)."""
+    return _get(_fmt("forms", app_id=app_id, version=version), {"rows": rows})
+
+
+@mcp.tool()
+def list_datalists(app_id: str, version: str, rows: int = 200) -> str:
+    """List datalists in an app version."""
+    return _get(_fmt("datalists", app_id=app_id, version=version), {"rows": rows})
+
+
+@mcp.tool()
+def list_userviews(app_id: str, version: str, rows: int = 200) -> str:
+    """List userviews in an app version."""
+    return _get(_fmt("userviews", app_id=app_id, version=version), {"rows": rows})
+
+
+@mcp.tool()
+def list_form_columns(app_id: str, version: str, form_id: str) -> str:
+    """List the columns (fields) of a form's table."""
+    return _get(_fmt("form_columns", app_id=app_id, version=version, form_id=form_id))
+
+
+@mcp.tool()
+def get_form_definition(
+    app_id: str, version: str, form_id: str, summary: bool = False, max_chars: int = 80000
+) -> str:
+    """Get a form's JSON definition. summary=true returns an overview with element ids."""
+    defn = _load_definition("form_page", app_id, version, form_id)
+    return _render(defn, summary, max_chars)
+
+
+@mcp.tool()
+def get_form_element(app_id: str, version: str, form_id: str, element_id: str) -> str:
+    """Get the JSON of one element (field, section, grid...) inside a form, by its id."""
+    defn = _load_definition("form_page", app_id, version, form_id)
+    el = find_element(defn, element_id)
+    if el is None:
+        raise RuntimeError(f"No element with id '{element_id}' in form '{form_id}'.")
+    return json.dumps(el, separators=(",", ":"))
+
+
+@mcp.tool()
+def get_datalist_definition(
+    app_id: str, version: str, datalist_id: str, summary: bool = False, max_chars: int = 80000
+) -> str:
+    """Get a datalist's JSON definition (binder, columns, filters, actions)."""
+    defn = _load_definition("datalist_page", app_id, version, datalist_id)
+    return _render(defn, summary, max_chars)
+
+
+@mcp.tool()
+def get_userview_definition(
+    app_id: str, version: str, userview_id: str, summary: bool = False, max_chars: int = 80000
+) -> str:
+    """Get a userview's JSON definition (categories and menus)."""
+    defn = _load_definition("userview_page", app_id, version, userview_id)
+    return _render(defn, summary, max_chars)
+
+
+@mcp.tool()
+def joget_get(path: str, query: dict | None = None) -> str:
+    """Read-only GET against any Joget path (for exploring endpoints). Never writes."""
+    return _get(path, query)
+
+
+# ---- reading one part of a definition ---------------------------------------
+
+_KIND_PAGE = {"form": "form_page", "datalist": "datalist_page", "userview": "userview_page"}
+
+
+@mcp.tool()
+def get_definition_part(kind: str, app_id: str, version: str, item_id: str, path: str) -> str:
+    """Read one part of a definition by dotted path, e.g. binder.properties.sql (datalist)
+    or properties.loadBinder (form). List positions are numbers: columns.0.label.
+    kind is form, datalist or userview. For a form element use get_form_element."""
+    if kind not in _KIND_PAGE:
+        raise RuntimeError("kind must be form, datalist or userview")
+    cur: Any = _load_definition(_KIND_PAGE[kind], app_id, version, item_id)
+    walked = []
+    for key in path.split("."):
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+        elif isinstance(cur, list) and key.isdigit() and int(key) < len(cur):
+            cur = cur[int(key)]
+        else:
+            where = ".".join(walked) or "(top level)"
+            options = list(cur.keys())[:40] if isinstance(cur, dict) else f"list of {len(cur)}" if isinstance(cur, list) else type(cur).__name__
+            raise RuntimeError(f"'{key}' not found at {where}. Available: {options}")
+        walked.append(key)
+    return json.dumps(cur, indent=2) if isinstance(cur, (dict, list)) else str(cur)
+
+
+# ---- guarded form writes -----------------------------------------------------
+# Flow: preview_* (diff + change id, nothing is written) -> user approves -> apply_change.
+
+_pending: dict[str, dict] = {}
+
+
+def _canon(defn: Any) -> str:
+    return json.dumps(defn, sort_keys=True, separators=(",", ":"))
+
+
+def _diff(base: Any, new: Any, limit: int = 200) -> str:
+    a = json.dumps(base, indent=2, sort_keys=True).splitlines()
+    b = json.dumps(new, indent=2, sort_keys=True).splitlines()
+    lines = list(difflib.unified_diff(a, b, "current", "proposed", lineterm="", n=2))
+    if not lines:
+        return "(no changes)"
+    if len(lines) > limit:
+        lines = lines[:limit] + [f"... {len(lines) - limit} more diff lines not shown"]
+    return "\n".join(lines)
+
+
+def _check_form(new: Any, form_id: str, base: dict) -> list[str]:
+    if not isinstance(new, dict) or new.get("className") != FORM_CLASS:
+        raise RuntimeError(f"Definition must be a form (className {FORM_CLASS}).")
+    props = new.get("properties") or {}
+    if props.get("id") != form_id:
+        raise RuntimeError(f"The form id must stay '{form_id}' (got '{props.get('id')}').")
+    warnings = []
+    old = base.get("properties") or {}
+    for key in ("tableName", "tablename"):
+        if props.get(key) != old.get(key):
+            warnings.append(f"{key} changes from {old.get(key)!r} to {props.get(key)!r}: this points the form at a different table.")
+    return warnings
+
+
+def _check_datalist(new: Any, datalist_id: str, base: dict) -> list[str]:
+    if not isinstance(new, dict):
+        raise RuntimeError("A datalist definition must be a JSON object.")
+    if new.get("id") != datalist_id:
+        raise RuntimeError(f"The datalist id must stay '{datalist_id}' (got '{new.get('id')}').")
+    warnings = []
+    old_b, new_b = base.get("binder") or {}, new.get("binder") or {}
+    if old_b.get("className") != new_b.get("className"):
+        warnings.append(f"binder changes from {old_b.get('className')!r} to {new_b.get('className')!r}.")
+    old_ds = (old_b.get("properties") or {}).get("jdbcDatasource")
+    new_ds = (new_b.get("properties") or {}).get("jdbcDatasource")
+    if old_ds != new_ds:
+        warnings.append(f"jdbcDatasource changes from {old_ds!r} to {new_ds!r}: this points the list at a different database.")
+    return warnings
+
+
+def _register_change(
+    app_id: str, version: str, item_id: str, base: dict, new: dict, note: str, kind: str = "form"
+) -> str:
+    now = time.time()
+    for key in [k for k, v in _pending.items() if now - v["created"] > PENDING_TTL_SECONDS]:
+        del _pending[key]
+    warnings = _check_form(new, item_id, base) if kind == "form" else _check_datalist(new, item_id, base)
+    change_id = uuid.uuid4().hex[:8]
+    _pending[change_id] = {
+        "created": now,
+        "kind": kind,
+        "app_id": app_id,
+        "version": version,
+        "item_id": item_id,
+        "base_canon": _canon(base),
+        "base": base,
+        "new": new,
+        "note": note,
+    }
+    out = [f"change_id: {change_id}", f"target: {app_id} v{version} / {kind} {item_id}", f"change: {note}"]
+    out += [f"WARNING: {w}" for w in warnings]
+    out.append("nothing has been written. Review the diff, then call apply_change with this id.")
+    out.append("")
+    out.append(_diff(base, new))
+    return "\n".join(out)
+
+
+def _find_parent_and_index(defn: dict, element_id: str):
+    for i, el in enumerate(defn.get("elements") or []):
+        if isinstance(el, dict) and (el.get("properties") or {}).get("id") == element_id:
+            return defn, i
+        found = _find_parent_and_index(el, element_id) if isinstance(el, dict) else None
+        if found:
+            return found
+    return None
+
+
+def _set_path(root: Any, path: str, value: Any) -> None:
+    """Set a value by dotted path. Intermediate keys must exist; list positions are numbers."""
+    keys = path.split(".")
+    cur = root
+    for key in keys[:-1]:
+        if isinstance(cur, dict) and isinstance(cur.get(key), (dict, list)):
+            cur = cur[key]
+        elif isinstance(cur, list) and key.isdigit() and int(key) < len(cur) and isinstance(cur[int(key)], (dict, list)):
+            cur = cur[int(key)]
+        else:
+            raise RuntimeError(f"'{key}' in '{path}' is not an object or list, cannot go deeper.")
+    last = keys[-1]
+    if isinstance(cur, list):
+        if not (last.isdigit() and int(last) < len(cur)):
+            raise RuntimeError(f"'{last}' in '{path}' is not a valid position in a list of {len(cur)}.")
+        cur[int(last)] = value
+    else:
+        cur[last] = value
+
+
+def _current_at(root: Any, path: str) -> Any:
+    cur = root
+    for key in path.split("."):
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+        elif isinstance(cur, list) and key.isdigit() and int(key) < len(cur):
+            cur = cur[int(key)]
+        else:
+            return None
+    return cur
+
+
+def _match_existing_type(root: Any, path: str, value: Any) -> tuple[Any, bool]:
+    """Joget stores simple properties as text ("100", "true"). If the current value is text
+    and the new value arrives as a number or boolean, keep it as text so types stay consistent.
+    Returns (value, was_converted)."""
+    if isinstance(_current_at(root, path), str):
+        if isinstance(value, bool):
+            return ("true" if value else "false"), True
+        if isinstance(value, (int, float)):
+            return str(value), True
+    return value, False
+
+
+@mcp.tool()
+def preview_set_form_property(
+    app_id: str,
+    version: str,
+    form_id: str,
+    element_id: str,
+    property_path: str,
+    value: Any,
+    value_is_json: bool = False,
+) -> str:
+    """Preview changing one property of a form element (or of the form itself when
+    element_id is empty). property_path is relative to the element's properties and can be
+    dotted, e.g. 'label', 'validations', 'optionsBinder.properties.sql'. Pass value_is_json=true
+    to parse a string value as JSON (for lists/objects). Writes nothing."""
+    base = _load_definition("form_page", app_id, version, form_id)
+    new = copy.deepcopy(base)
+    target = new if not element_id else find_element(new, element_id)
+    if target is None:
+        raise RuntimeError(f"No element with id '{element_id}' in form '{form_id}'.")
+    if value_is_json and isinstance(value, str):
+        value = json.loads(value)
+    props = target.setdefault("properties", {})
+    value, converted = _match_existing_type(props, property_path, value)
+    _set_path(props, property_path, value)
+    label = element_id or "form"
+    note = f"set {label}.{property_path}" + (" (stored as text, like the current value)" if converted else "")
+    return _register_change(app_id, version, form_id, base, new, note)
+
+
+@mcp.tool()
+def preview_replace_form_element(
+    app_id: str, version: str, form_id: str, element_id: str, element_json: str
+) -> str:
+    """Preview replacing a whole element (and its children) with new JSON. Writes nothing."""
+    base = _load_definition("form_page", app_id, version, form_id)
+    new = copy.deepcopy(base)
+    found = _find_parent_and_index(new, element_id)
+    if not found:
+        raise RuntimeError(f"No element with id '{element_id}' in form '{form_id}'.")
+    parent, index = found
+    replacement = json.loads(element_json)
+    if not isinstance(replacement, dict) or "className" not in replacement:
+        raise RuntimeError("element_json must be an object with a className.")
+    parent["elements"][index] = replacement
+    return _register_change(app_id, version, form_id, base, new, f"replace element {element_id}")
+
+
+@mcp.tool()
+def preview_add_form_element(
+    app_id: str, version: str, form_id: str, parent_element_id: str, element_json: str, index: int = -1
+) -> str:
+    """Preview adding an element inside a container (a Column, Section, etc.) at a position
+    (-1 = end). Writes nothing."""
+    base = _load_definition("form_page", app_id, version, form_id)
+    new = copy.deepcopy(base)
+    parent = find_element(new, parent_element_id) if parent_element_id else new
+    if parent is None:
+        raise RuntimeError(f"No element with id '{parent_element_id}' in form '{form_id}'.")
+    element = json.loads(element_json)
+    if not isinstance(element, dict) or "className" not in element:
+        raise RuntimeError("element_json must be an object with a className.")
+    siblings = parent.setdefault("elements", [])
+    siblings.insert(len(siblings) if index < 0 else index, element)
+    new_id = (element.get("properties") or {}).get("id")
+    return _register_change(app_id, version, form_id, base, new, f"add element {new_id} to {parent_element_id or 'form'}")
+
+
+@mcp.tool()
+def preview_replace_form(app_id: str, version: str, form_id: str, new_definition_json: str) -> str:
+    """Preview replacing the entire form definition with new JSON. Writes nothing."""
+    base = _load_definition("form_page", app_id, version, form_id)
+    return _register_change(app_id, version, form_id, base, json.loads(new_definition_json), "replace whole form")
+
+
+@mcp.tool()
+def preview_set_datalist_property(
+    app_id: str,
+    version: str,
+    datalist_id: str,
+    property_path: str,
+    value: Any,
+    value_is_json: bool = False,
+) -> str:
+    """Preview changing one property of a datalist. property_path is dotted from the datalist's
+    top level, e.g. 'binder.properties.sql', 'pageSize', 'columns.0.label'. Pass
+    value_is_json=true to parse a string value as JSON (for lists/objects). Writes nothing."""
+    base = _load_definition("datalist_page", app_id, version, datalist_id)
+    new = copy.deepcopy(base)
+    if value_is_json and isinstance(value, str):
+        value = json.loads(value)
+    value, converted = _match_existing_type(new, property_path, value)
+    _set_path(new, property_path, value)
+    note = f"set {property_path}" + (" (stored as text, like the current value)" if converted else "")
+    return _register_change(app_id, version, datalist_id, base, new, note, kind="datalist")
+
+
+@mcp.tool()
+def preview_replace_datalist(app_id: str, version: str, datalist_id: str, new_definition_json: str) -> str:
+    """Preview replacing the entire datalist definition with new JSON. Writes nothing."""
+    base = _load_definition("datalist_page", app_id, version, datalist_id)
+    return _register_change(
+        app_id, version, datalist_id, base, json.loads(new_definition_json), "replace whole datalist", kind="datalist"
+    )
+
+
+def _post_save(kind: str, app_id: str, version: str, item_id: str, defn: dict) -> dict:
+    parts = urlsplit(BASE_URL)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    url = f"{BASE_URL}/{_fmt(kind + '_save', app_id=app_id, version=version, item_id=item_id)}"
+    page = f"{BASE_URL}/{_fmt(kind + '_page', app_id=app_id, version=version, item_id=item_id)}"
+    payload = json.dumps(defn, separators=(",", ":")).encode("utf-8")
+    with httpx.Client(
+        auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=60, follow_redirects=False
+    ) as client:
+        r = client.post(
+            url,
+            files={"jsonFile": ("blob", payload, "text/plain")},
+            headers={"Origin": origin, "Referer": page, "X-Requested-With": "XMLHttpRequest"},
+        )
+    if r.status_code >= 300:
+        raise RuntimeError(f"Save failed: HTTP {r.status_code}: {r.text[:500]}")
+    try:
+        body = r.json()
+    except ValueError:
+        raise RuntimeError(f"Save returned a non-JSON reply: {r.text[:300]}")
+    if body.get("success") is not True:
+        raise RuntimeError(f"Joget did not report success: {str(body)[:500]}")
+    return body
+
+
+def _audit(entry: dict) -> None:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    entry = {"time": datetime.now().isoformat(timespec="seconds"), "user": USERNAME, **entry}
+    with open(BACKUP_DIR / "audit.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+@mcp.tool()
+def apply_change(change_id: str) -> str:
+    """Apply a previewed change (form or datalist). Only call this after the user has seen
+    the diff and agreed. Re-checks the item is unchanged since the preview, writes a backup,
+    saves, then reads it back to verify."""
+    if not ALLOW_WRITE:
+        raise RuntimeError("Writes are disabled. Set JOGET_ALLOW_WRITE=true in the server's environment to enable them.")
+    ch = _pending.get(change_id)
+    if not ch:
+        raise RuntimeError("Unknown or expired change id. Run the preview again.")
+    if time.time() - ch["created"] > PENDING_TTL_SECONDS:
+        del _pending[change_id]
+        raise RuntimeError("This change expired. Run the preview again.")
+    kind, app_id, version, item_id = ch["kind"], ch["app_id"], ch["version"], ch["item_id"]
+
+    current = _load_definition(f"{kind}_page", app_id, version, item_id)
+    if _canon(current) != ch["base_canon"]:
+        raise RuntimeError(f"The {kind} changed in Joget after the preview. Nothing was saved. Run the preview again.")
+
+    # Forms keep the plain id as file stem; datalists are prefixed (ids cannot contain a dot).
+    stem = item_id if kind == "form" else f"datalist.{item_id}"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = BACKUP_DIR / app_id / f"{stem}__v{version}__{stamp}.json"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    counter = 1
+    while backup.exists():  # never overwrite an earlier backup, even within the same second
+        counter += 1
+        backup = BACKUP_DIR / app_id / f"{stem}__v{version}__{stamp}-{counter}.json"
+    backup.write_text(json.dumps(current, indent=2), encoding="utf-8")
+
+    _post_save(kind, app_id, version, item_id, ch["new"])
+    after = _load_definition(f"{kind}_page", app_id, version, item_id)
+    verified = _canon(after) == _canon(ch["new"])
+    _audit(
+        {
+            "action": f"save_{kind}",
+            "app": app_id,
+            "version": version,
+            "item": item_id,
+            "change": ch["note"],
+            "backup": str(backup),
+            "verified": verified,
+        }
+    )
+    del _pending[change_id]
+    return json.dumps(
+        {
+            "saved": True,
+            "verified_by_readback": verified,
+            "backup": str(backup.relative_to(BACKUP_DIR)),
+            "note": None if verified else "Saved, but the stored form differs slightly from what was sent (Joget may normalise it). Check it in the builder.",
+        },
+        indent=2,
+    )
+
+
+@mcp.tool()
+def list_backups(app_id: str = "", item_id: str = "") -> str:
+    """List saved backups of forms and datalists (newest first), optionally filtered by app
+    and item id. Datalist backups are named datalist.<id>__v..."""
+    if not BACKUP_DIR.exists():
+        return "[]"
+    files = sorted(BACKUP_DIR.glob("*/*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    out = []
+    for f in files:
+        if app_id and f.parent.name != app_id:
+            continue
+        if item_id and not (f.name.startswith(f"{item_id}__") or f.name.startswith(f"datalist.{item_id}__")):
+            continue
+        out.append(str(f.relative_to(BACKUP_DIR)))
+    return json.dumps(out[:100], indent=2)
+
+
+@mcp.tool()
+def preview_restore_backup(backup_file: str) -> str:
+    """Preview restoring a form or datalist from a backup (name from list_backups). Writes
+    nothing; apply with apply_change."""
+    path = (BACKUP_DIR / backup_file).resolve()
+    if not path.is_file() or BACKUP_DIR.resolve() not in path.parents:
+        raise RuntimeError("Backup not found inside the backup folder.")
+    m = re.match(r"^(?P<stem>.+)__v(?P<version>[^_]+)__\d{8}-\d{6}(?:-\d+)?\.json$", path.name)
+    if not m:
+        raise RuntimeError("Unrecognised backup file name.")
+    stem = m["stem"]
+    kind = "datalist" if stem.startswith("datalist.") else "form"
+    item_id = stem.split(".", 1)[1] if kind == "datalist" else stem
+    app_id, version = path.parent.name, m["version"]
+    new = json.loads(path.read_text(encoding="utf-8"))
+    base = _load_definition(f"{kind}_page", app_id, version, item_id)
+    return _register_change(app_id, version, item_id, base, new, f"restore from {backup_file}", kind=kind)
+
+
+if __name__ == "__main__":
+    mcp.run()

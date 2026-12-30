@@ -1,0 +1,53 @@
+# Joget MCP server
+
+Lets an AI assistant read a Joget DX app and make guarded changes to forms and datalists through MCP.
+
+## Tools
+
+| Group | Tools |
+|---|---|
+| Apps | `list_apps`, `list_app_versions`, `joget_server_info` |
+| Forms | `list_forms`, `list_form_columns`, `get_form_definition`, `get_form_element` |
+| Datalists | `list_datalists`, `get_datalist_definition` |
+| Userviews (read only) | `list_userviews`, `get_userview_definition` |
+| Explore | `get_definition_part`, `joget_get` |
+| Preview a change | `preview_set_form_property`, `preview_add_form_element`, `preview_replace_form_element`, `preview_replace_form`, `preview_set_datalist_property`, `preview_replace_datalist` |
+| Save and undo | `apply_change`, `list_backups`, `preview_restore_backup` |
+
+## How changes work
+
+1. A `preview_*` tool shows a diff and returns a change id. Nothing is written.
+2. After you approve, `apply_change` checks the item is unchanged, writes a backup, saves and reads it back.
+3. To undo, use `list_backups`, then `preview_restore_backup`, then `apply_change`.
+
+Tested against Joget DX 9 forms. Datalist and userview reading is less tested.
+
+## Setup
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Connect to Claude desktop
+
+Add this under `mcpServers` in the Claude desktop config. See `env.example` for all settings.
+
+```json
+{
+  "mcpServers": {
+    "joget": {
+      "command": "/absolute/path/to/.venv/bin/python",
+      "args": ["/absolute/path/to/server.py"],
+      "env": {
+        "JOGET_BASE_URL": "http://localhost:8080/jw",
+        "JOGET_USERNAME": "...",
+        "JOGET_PASSWORD": "...",
+        "JOGET_ALLOW_WRITE": "false"
+      }
+    }
+  }
+}
+```
+
+The server runs over stdio only.
