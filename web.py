@@ -1,30 +1,33 @@
-"""Web page for the Joget agent, for one person on their own computer.
+"""Web page for the Joget agent, running on your own computer.
 
     python web.py        then open http://127.0.0.1:8000
 
-Needs ANTHROPIC_API_KEY in .env. The Joget URL and login are typed into the page and
-kept in memory only. There are no user accounts yet, so it listens on 127.0.0.1 only:
-do not expose it to a network.
+Needs ANTHROPIC_API_KEY in .env. Users sign up, then save Joget projects; see store.py
+for how passwords are kept. It listens on 127.0.0.1 only. Before putting it on a
+network it needs HTTPS, sign-up and login limits, and checks on which URLs it may call.
 """
 import asyncio
 import hashlib
+import json
 import uuid
 
 import httpx
 import uvicorn
 from claude_agent_sdk import AssistantMessage, ClaudeSDKClient, ResultMessage, TextBlock, ToolUseBlock
 from starlette.applications import Starlette
-from starlette.responses import FileResponse
+from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import agent
+import store
 
+COOKIE = "session"
 HOST, PORT = "127.0.0.1", 8000
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 
 
-def project_settings(base: dict, form: dict) -> dict:
+def project_settings(base: dict, form: dict, user_id: int) -> dict:
     """Server settings for the project typed into the page. JOGET_* from .env is not reused."""
     url = str(form.get("url", "")).strip().rstrip("/")
     username = str(form.get("username", "")).strip()
@@ -37,8 +40,8 @@ def project_settings(base: dict, form: dict) -> dict:
         JOGET_USERNAME=username,
         JOGET_PASSWORD=password,
         JOGET_ALLOW_WRITE="true" if form.get("allow_write") is True else "false",
-        # Same URL and login -> same backups folder.
-        JOGET_PROJECT_ID=hashlib.sha256(f"{url}\n{username}".encode()).hexdigest()[:16],
+        # Same account, URL and login -> same backups folder.
+        JOGET_PROJECT_ID=hashlib.sha256(f"{user_id}\n{url}\n{username}".encode()).hexdigest()[:16],
     )
     return settings
 
@@ -106,6 +109,10 @@ async def session(socket: WebSocket) -> None:
     if host not in ALLOWED_HOSTS or socket.headers.get("origin") != f"http://{host}":
         await socket.close(code=1008)
         return
+    token = socket.cookies.get(COOKIE)
+    if store.user_for(token) is None:
+        await socket.close(code=1008)
+        return
     await socket.accept()
     worker = None
     tasks: asyncio.Queue = asyncio.Queue()
@@ -114,10 +121,14 @@ async def session(socket: WebSocket) -> None:
         while True:
             message = await socket.receive_json()
             kind = message.get("type")
+            user_id = store.user_for(token)  # checked every time: logout ends this too
+            if user_id is None:
+                break
             if kind == "connect" and worker is None:
                 try:
+                    project = store.get_project(user_id, message.get("project_id"))
                     settings = project_settings(
-                        agent.load_settings(required=("ANTHROPIC_API_KEY",)), message)
+                        agent.load_settings(required=("ANTHROPIC_API_KEY",)), project, user_id)
                     await check_login(settings)
                 except (ValueError, SystemExit) as exc:
                     await socket.send_json({"type": "error", "text": str(exc)})
@@ -142,7 +153,97 @@ async def index(request):
     return FileResponse(agent.HERE / "static" / "index.html")
 
 
-app = Starlette(routes=[Route("/", index), WebSocketRoute("/ws", session)])
+async def body(request) -> dict:
+    """JSON from our own page only. Other websites cannot send this Origin."""
+    host = request.headers.get("host", "")
+    if host not in ALLOWED_HOSTS or request.headers.get("origin") != f"http://{host}":
+        raise PermissionError("Request refused.")
+    try:
+        data = await request.json()
+    except json.JSONDecodeError:
+        raise ValueError("Invalid request.")
+    if not isinstance(data, dict):
+        raise ValueError("Invalid request.")
+    return data
+
+
+def current_user(request) -> int:
+    user_id = store.user_for(request.cookies.get(COOKIE))
+    if user_id is None or request.headers.get("host") not in ALLOWED_HOSTS:
+        raise PermissionError("Please log in.")
+    return user_id
+
+
+def api(handler):
+    async def wrapped(request):
+        try:
+            return await handler(request)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, 403)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, 400)
+    return wrapped
+
+
+def logged_in(user_id: int) -> JSONResponse:
+    reply = JSONResponse({"ok": True})
+    # No "secure" flag because this is plain HTTP on localhost. Add it with HTTPS.
+    reply.set_cookie(COOKIE, store.new_session(user_id), max_age=store.SESSION_SECONDS,
+                     httponly=True, samesite="strict")
+    return reply
+
+
+@api
+async def signup(request):
+    data = await body(request)
+    return logged_in(store.create_user(data.get("email"), data.get("password")))
+
+
+@api
+async def login(request):
+    data = await body(request)
+    return logged_in(store.check_user(data.get("email"), data.get("password")))
+
+
+@api
+async def logout(request):
+    await body(request)
+    store.end_session(request.cookies.get(COOKIE))
+    reply = JSONResponse({"ok": True})
+    reply.delete_cookie(COOKIE)
+    return reply
+
+
+@api
+async def projects(request):
+    if request.method == "GET":
+        return JSONResponse(store.list_projects(current_user(request)))
+    data = await body(request)
+    user_id = current_user(request)
+    settings = project_settings({}, data, user_id)  # validates the fields
+    await check_login(settings)
+    project_id = store.add_project(
+        user_id, data.get("name"), settings["JOGET_BASE_URL"], settings["JOGET_USERNAME"],
+        settings["JOGET_PASSWORD"], data.get("allow_write") is True)
+    return JSONResponse({"id": project_id})
+
+
+@api
+async def delete_project(request):
+    await body(request)
+    store.delete_project(current_user(request), request.path_params["project_id"])
+    return JSONResponse({"ok": True})
+
+
+app = Starlette(routes=[
+    Route("/", index),
+    Route("/api/signup", signup, methods=["POST"]),
+    Route("/api/login", login, methods=["POST"]),
+    Route("/api/logout", logout, methods=["POST"]),
+    Route("/api/projects", projects, methods=["GET", "POST"]),
+    Route("/api/projects/{project_id:int}", delete_project, methods=["DELETE"]),
+    WebSocketRoute("/ws", session),
+])
 
 if __name__ == "__main__":
     uvicorn.run(app, host=HOST, port=PORT)

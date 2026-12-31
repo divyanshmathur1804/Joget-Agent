@@ -49,7 +49,9 @@ Type a task. The agent reads the app and prepares the change, shows you the diff
 python web.py
 ```
 
-Open http://127.0.0.1:8000, enter the Joget URL and login, then describe a change. Each save needs a click. The login is kept in memory only. There are no user accounts yet, so keep it on your own computer.
+Open http://127.0.0.1:8000, create an account, add a Joget project, then describe a change. Each save needs a click.
+
+Accounts and projects are stored in `~/.joget-agent/`. Account passwords are hashed and Joget passwords are encrypted with the key in `secret.key` there. That protects a copied database, not someone who can read the whole folder. Keep it on your own computer: it has no HTTPS or sign-up limits yet.
 
 ## Connect to Claude desktop
 

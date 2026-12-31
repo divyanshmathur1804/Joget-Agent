@@ -129,11 +129,14 @@ def load_settings(
 
 
 def build_options(settings: dict[str, str], approvals: Approvals) -> ClaudeAgentOptions:
-    joget_env = {k: v for k, v in settings.items() if k.startswith("JOGET_")}
+    joget_env = {k: v for k, v in settings.items() if k.startswith("JOGET_") and k != "JOGET_PASSWORD"}
+    # The MCP server config is passed on a command line, which other processes can list.
+    # The password goes through the environment instead; the server process inherits it.
+    secrets = {k: settings[k] for k in ("ANTHROPIC_API_KEY", "JOGET_PASSWORD") if k in settings}
     return ClaudeAgentOptions(
         model=settings.get("AGENT_MODEL", DEFAULT_MODEL),
         system_prompt=SYSTEM_PROMPT,
-        env={"ANTHROPIC_API_KEY": settings["ANTHROPIC_API_KEY"]},
+        env=secrets,
         mcp_servers={"joget": {"type": "stdio", "command": sys.executable,
                                "args": [str(HERE / "server.py")], "env": joget_env}},
         strict_mcp_config=True,

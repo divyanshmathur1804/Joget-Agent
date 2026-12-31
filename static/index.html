@@ -23,18 +23,35 @@
   .add { color: #16a34a; } .del { color: #dc2626; }
   #bar { position: fixed; left: 0; right: 0; bottom: 0; background: Canvas; border-top: 1px solid var(--line); }
   #bar form { max-width: 760px; margin: 0 auto; padding: 12px 16px; display: flex; gap: 8px; }
+  h2 { font-size: 16px; margin: 24px 0 0; }
+  .project { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+  .project span { flex: 1; overflow-wrap: anywhere; }
   [hidden] { display: none !important; }
 </style>
 <h1>Joget Agent</h1>
-<div id="status">Connect a project to start.</div>
+<div id="status">Log in to start.</div>
+<p id="notice" class="error"></p>
 
-<form id="connect">
-  <label for="url">Joget URL</label><input id="url" placeholder="https://your-server/jw" required>
-  <label for="username">Username</label><input id="username" required autocomplete="off">
-  <label for="password">Password</label><input id="password" type="password" required autocomplete="off">
-  <label><input type="checkbox" id="write"> Allow saving changes (each one still needs your approval)</label>
-  <p><button class="main" id="go">Connect</button></p>
+<form id="auth" hidden>
+  <label for="email">Email</label><input id="email" type="email" required autocomplete="username">
+  <label for="secret">Password (at least 8 characters)</label>
+  <input id="secret" type="password" required minlength="8" autocomplete="current-password">
+  <p><button class="main" value="login">Log in</button> <button value="signup">Create account</button></p>
 </form>
+
+<div id="home" hidden>
+  <div id="list"></div>
+  <form id="add">
+    <h2>Add a project</h2>
+    <label for="name">Name</label><input id="name" placeholder="UAT" required autocomplete="off">
+    <label for="url">Joget URL</label><input id="url" placeholder="https://your-server/jw" required>
+    <label for="username">Joget username</label><input id="username" required autocomplete="off">
+    <label for="password">Joget password</label><input id="password" type="password" required autocomplete="off">
+    <label><input type="checkbox" id="write"> Allow saving changes (each one still needs your approval)</label>
+    <p><button class="main" id="go">Test and save</button></p>
+  </form>
+  <p><button id="logout">Log out</button></p>
+</div>
 
 <div id="log"></div>
 
@@ -47,8 +64,75 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const socket = new WebSocket(`ws://${location.host}/ws`);
+let socket;
 const send = data => socket.send(JSON.stringify(data));
+
+async function api(path, method = "GET", data) {
+  const reply = await fetch(path, { method, headers: { "Content-Type": "application/json" },
+                                    body: data && JSON.stringify(data) });
+  const result = await reply.json().catch(() => ({ error: "Something went wrong." }));
+  if (!reply.ok) throw new Error(result.error || "Something went wrong.");
+  return result;
+}
+const say = text => $("notice").textContent = text;
+
+async function home() {
+  let projects;
+  try { projects = await api("/api/projects"); }
+  catch { $("auth").hidden = false; $("home").hidden = true; return; }
+  $("auth").hidden = true;
+  $("home").hidden = false;
+  $("status").textContent = projects.length ? "Choose a project." : "Add your first project.";
+  $("list").replaceChildren();
+  for (const p of projects) {
+    const row = add("project", "", $("list"));
+    add("", `${p.name}: ${p.url} (${p.username})`, row, "span");
+    add("main", "Open", row, "button").onclick = () => openProject(p.id);
+    add("", "Remove", row, "button").onclick = async () => {
+      if (!confirm(`Remove ${p.name}?`)) return;
+      try { await api(`/api/projects/${p.id}`, "DELETE", {}); } catch (e) { say(e.message); }
+      home();
+    };
+  }
+}
+
+function openProject(id) {
+  say("");
+  socket = new WebSocket(`ws://${location.host}/ws`);
+  socket.onopen = () => send({ type: "connect", project_id: id });
+  socket.onmessage = onMessage;
+  socket.onclose = () => {
+    $("status").textContent = "Disconnected. Reload the page to start again.";
+    $("send").disabled = true;
+  };
+}
+
+$("auth").onsubmit = async e => {
+  e.preventDefault();
+  say("");
+  try {
+    await api(`/api/${e.submitter?.value || "login"}`, "POST", { email: $("email").value, password: $("secret").value });
+    $("secret").value = "";
+    home();
+  } catch (error) { say(error.message); }
+};
+$("add").onsubmit = async e => {
+  e.preventDefault();
+  say("");
+  $("go").disabled = true;
+  try {
+    await api("/api/projects", "POST", { name: $("name").value, url: $("url").value,
+      username: $("username").value, password: $("password").value, allow_write: $("write").checked });
+    $("add").reset();
+    await home();
+  } catch (error) { say(error.message); }
+  $("go").disabled = false;
+};
+$("logout").onclick = async () => {
+  await api("/api/logout", "POST", {});
+  location.reload();
+};
+home();
 
 // Everything from Joget or the model goes in as text, never as HTML.
 function add(cls, text, parent = $("log"), tag = "div") {
@@ -79,36 +163,25 @@ function approval(data) {
   });
 }
 
-socket.onmessage = event => {
+function onMessage(event) {
   const data = JSON.parse(event.data);
   if (data.type === "connected") {
-    $("connect").hidden = true;
-    $("password").value = "";
+    $("home").hidden = true;
     $("bar").hidden = false;
     $("status").textContent = `${data.url} (${data.writes ? "can save after you approve" : "read-only"})`;
     $("task").focus();
   } else if (data.type === "text") add("msg", data.text);
   else if (data.type === "step") add("step", "… " + data.text);
   else if (data.type === "approve") approval(data);
-  else if (data.type === "error") { add("msg error", data.text); $("go").disabled = false; }
+  else if (data.type === "error") add("msg error", data.text);
   else if (data.type === "done") {
     if (data.error) add("msg error", "The task did not finish.");
     if (data.cost != null) add("step", `API cost this session: $${data.cost.toFixed(4)}`);
     $("send").disabled = false;
   }
   scroll();
-};
-socket.onclose = () => {
-  $("status").textContent = "Disconnected. Reload the page to start again.";
-  $("send").disabled = $("go").disabled = true;
-};
+}
 
-$("connect").onsubmit = e => {
-  e.preventDefault();
-  $("go").disabled = true;
-  send({ type: "connect", url: $("url").value, username: $("username").value,
-         password: $("password").value, allow_write: $("write").checked });
-};
 $("ask").onsubmit = e => {
   e.preventDefault();
   const text = $("task").value.trim();

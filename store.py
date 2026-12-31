@@ -1,0 +1,130 @@
+"""Accounts, login sessions and saved projects for web.py (SQLite).
+
+Account passwords are hashed with scrypt. Joget passwords are encrypted, because the
+agent has to send them to Joget. The key is in secret.key beside the database (or the
+APP_SECRET_KEY environment variable): keep it apart from database backups.
+"""
+import hashlib
+import hmac
+import os
+import secrets
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+
+SESSION_SECONDS = 7 * 24 * 3600
+
+
+def _folder() -> Path:
+    folder = Path(os.environ.get("AGENT_DATA_DIR") or Path.home() / ".joget-agent")
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return folder
+
+
+def _run(sql: str, args: tuple = ()):
+    """Run one statement. Returns (rows, last inserted id)."""
+    path = _folder() / "agent.db"
+    if not path.exists():
+        os.close(os.open(path, os.O_CREAT, 0o600))
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS users(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE, salt BLOB, hash BLOB);
+            CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER, expires REAL);
+            CREATE TABLE IF NOT EXISTS projects(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, url TEXT,
+                username TEXT, password BLOB, allow_write INTEGER);
+        """)
+        cursor = db.execute(sql, args)
+        return cursor.fetchall(), cursor.lastrowid
+
+
+def _cipher() -> Fernet:
+    key = os.environ.get("APP_SECRET_KEY")
+    if not key:
+        path = _folder() / "secret.key"
+        if not path.exists():
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "wb") as fh:
+                fh.write(Fernet.generate_key())
+        key = path.read_bytes()
+    return Fernet(key)
+
+
+def _hash(password: str, salt: bytes) -> bytes:
+    return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+
+
+def create_user(email, password) -> int:
+    email, password = str(email or "").strip().lower(), str(password or "")
+    if "@" not in email or len(password) < 8:
+        raise ValueError("Enter an email and a password of at least 8 characters.")
+    salt = secrets.token_bytes(16)
+    try:
+        return _run("INSERT INTO users(email, salt, hash) VALUES (?,?,?)",
+                    (email, salt, _hash(password, salt)))[1]
+    except sqlite3.IntegrityError:
+        raise ValueError("That email already has an account.")
+
+
+def check_user(email, password) -> int:
+    rows, _ = _run("SELECT id, salt, hash FROM users WHERE email=?", (str(email or "").strip().lower(),))
+    user_id, salt, expected = rows[0] if rows else (None, b"0" * 16, b"")
+    # Hash even for unknown emails, so both failures take about as long.
+    if not hmac.compare_digest(_hash(str(password or ""), salt), expected):
+        raise ValueError("Wrong email or password.")
+    return user_id
+
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def new_session(user_id: int) -> str:
+    token = secrets.token_urlsafe(32)
+    _run("DELETE FROM sessions WHERE expires < ?", (time.time(),))
+    _run("INSERT INTO sessions VALUES (?,?,?)", (_digest(token), user_id, time.time() + SESSION_SECONDS))
+    return token
+
+
+def user_for(token) -> int | None:
+    if not token:
+        return None
+    rows, _ = _run("SELECT user_id FROM sessions WHERE token=? AND expires > ?", (_digest(token), time.time()))
+    return rows[0][0] if rows else None
+
+
+def end_session(token) -> None:
+    if token:
+        _run("DELETE FROM sessions WHERE token=?", (_digest(token),))
+
+
+def add_project(user_id: int, name, url: str, username: str, password: str, allow_write: bool) -> int:
+    name = str(name or "").strip()[:80]
+    if not name:
+        raise ValueError("Give the project a name.")
+    return _run("INSERT INTO projects(user_id, name, url, username, password, allow_write) VALUES (?,?,?,?,?,?)",
+                (user_id, name, url, username, _cipher().encrypt(password.encode()), int(allow_write)))[1]
+
+
+def list_projects(user_id: int) -> list[dict]:
+    """Never includes passwords: this goes to the browser."""
+    rows, _ = _run("SELECT id, name, url, username, allow_write FROM projects WHERE user_id=? ORDER BY id", (user_id,))
+    return [{"id": i, "name": n, "url": u, "username": un, "allow_write": bool(w)} for i, n, u, un, w in rows]
+
+
+def get_project(user_id: int, project_id) -> dict:
+    """One project with its password, only for its owner."""
+    rows, _ = _run("SELECT url, username, password, allow_write FROM projects WHERE id=? AND user_id=?",
+                   (project_id if isinstance(project_id, int) else -1, user_id))
+    if not rows:
+        raise ValueError("Project not found.")
+    url, username, password, allow_write = rows[0]
+    return {"url": url, "username": username, "password": _cipher().decrypt(password).decode(),
+            "allow_write": bool(allow_write)}
+
+
+def delete_project(user_id: int, project_id: int) -> None:
+    _run("DELETE FROM projects WHERE id=? AND user_id=?", (project_id, user_id))
