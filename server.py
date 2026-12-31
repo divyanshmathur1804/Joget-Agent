@@ -77,6 +77,8 @@ PATHS = {
     "process_json": "web/json/console/app/{app_id}/{version}/process/builder/json",
     "process_json_console": "web/console/app/{app_id}/{version}/process/builder/json",
     "process_page": "web/console/app/{app_id}/{version}/process/builder",
+    # Mapping changes only (see _post_process_save). Not yet tried live.
+    "process_save": "web/console/app/{app_id}/{version}/process/builder/save",
 }
 
 FORM_CLASS = "org.joget.apps.form.model.Form"
@@ -517,7 +519,52 @@ def _check_userview(new: Any, userview_id: str, base: dict) -> list[str]:
     return warnings
 
 
-_CHECKS = {"form": _check_form, "datalist": _check_datalist, "userview": _check_userview}
+def _mapping_delta(base: dict, new: dict) -> dict:
+    """What changed, in the shape the process builder sends: {section: {key: [old, new]}}."""
+    delta = {}
+    for section in MAPPING_SECTIONS:
+        old, cur = base.get(section) or {}, new.get(section) or {}
+        changed = {}
+        for key in sorted(set(old) | set(cur)):
+            if key not in cur:
+                changed[key] = [old[key], 0, 0]
+            elif key not in old:
+                changed[key] = [cur[key]]
+            elif _canon(old[key]) != _canon(cur[key]):
+                changed[key] = [old[key], cur[key]]
+        if changed:
+            delta[section] = changed
+    return delta
+
+
+def _check_process(new: Any, item_id: str, base: dict) -> list[str]:
+    if _canon(new.get("xpdl")) != _canon(base.get("xpdl")):
+        raise RuntimeError("Only activity mappings can be changed, not the process flow.")
+    delta = _mapping_delta(base, new)
+    if not delta:
+        raise RuntimeError("Nothing would change.")
+    warnings = []
+    for section, changes in delta.items():
+        removed = [k for k, v in changes.items() if len(v) == 3]
+        if removed:
+            warnings.append(f"{section} mappings are REMOVED: {', '.join(removed)}")
+    if "activityPlugins" in delta:
+        warnings.append("plugin mappings change: this changes what RUNS on the Joget server.")
+    if "participants" in delta:
+        warnings.append("participants change: this affects who receives tasks or may start the process.")
+    warnings.append("applies to the live process of this app version, including cases already running.")
+    return warnings
+
+
+_CHECKS = {"form": _check_form, "datalist": _check_datalist, "userview": _check_userview,
+           "process": _check_process}
+
+
+def _load(kind: str, app_id: str, version: str, item_id: str) -> dict:
+    if kind == "process":
+        return _load_process(app_id, version)
+    return _load_definition(f"{kind}_page", app_id, version, item_id)
+
 
 
 def _register_change(
@@ -800,7 +847,7 @@ def preview_add_menu(
                             f"add menu {_menu_id(menu)} after {after_menu_id}", kind="userview")
 
 
-# ---- process design (read only) ----------------------------------------------
+# ---- process design ----------------------------------------------------------
 
 MAPPING_SECTIONS = ("activityForms", "activityPlugins", "participants")
 
@@ -899,6 +946,109 @@ def get_process_part(app_id: str, version: str, path: str) -> str:
     return text
 
 
+# ---- process mapping changes -------------------------------------------------
+
+
+def _check_mapping_key(data: dict, section: str, key: str) -> None:
+    if section not in MAPPING_SECTIONS:
+        raise RuntimeError(f"section must be one of {', '.join(MAPPING_SECTIONS)}")
+    if key in (data.get(section) or {}):
+        return
+    process_id, _, item = key.partition("::")
+    processes = _children(data["xpdl"], "WorkflowProcesses", "WorkflowProcess")
+    proc = next((p for p in processes if _attr(p, "Id") == process_id), None)
+    if proc is None:
+        raise RuntimeError(f"No process '{process_id}'. The key is processId::activityId.")
+    if section == "participants":
+        package = data["xpdl"].get("Package", data["xpdl"])
+        allowed = {_attr(p, "Id") for p in _children(package, "Participants", "Participant")}
+        allowed.add("processStartWhiteList")
+    else:
+        allowed = {_attr(a, "Id") for a in _children(proc, "Activities", "Activity")}
+        allowed.add("runProcess")  # the start form
+    if item not in allowed:
+        raise RuntimeError(f"'{item}' is not in process '{process_id}'.")
+
+
+def _register_mapping(app_id: str, version: str, base: dict, section: str, key: str,
+                      mapping: dict, note: str) -> str:
+    new = copy.deepcopy(base)
+    entries = new.get(section) or {}
+    entries[key] = mapping
+    new[section] = entries
+    out = _register_change(app_id, version, "design", base, new, note, kind="process")
+    if section == "activityForms" and mapping.get("formId"):
+        forms = _all_items(_fmt("forms", app_id=app_id, version=version))
+        if not any(f.get("id") == mapping["formId"] for f in forms):
+            out = f"{out}\nWARNING: no form with id '{mapping['formId']}' was found in this app."
+    return out
+
+
+@mcp.tool()
+def preview_set_process_mapping(
+    app_id: str, version: str, section: str, key: str, property_path: str,
+    value: Any, value_is_json: bool = False,
+) -> str:
+    """Preview changing one property of an existing mapping. section is activityForms,
+    activityPlugins or participants; key is processId::activityId (or ::participantId).
+    property_path examples: formId, autoContinue, value. Writes nothing."""
+    base = _load_process(app_id, version)
+    mapping = copy.deepcopy((base.get(section) or {}).get(key))
+    if section not in MAPPING_SECTIONS or not isinstance(mapping, dict):
+        raise RuntimeError(f"No existing mapping '{key}' in {section}. Use preview_replace_process_mapping.")
+    old = _current_at(mapping, property_path)
+    if value_is_json and isinstance(value, str):
+        value = json.loads(value)
+    # Mappings mix real true/false with text, so follow whatever the current value is.
+    if isinstance(old, bool) and isinstance(value, str) and value.lower() in ("true", "false"):
+        value = value.lower() == "true"
+    value, _ = _match_existing_type(mapping, property_path, value)
+    _set_path(mapping, property_path, value)
+    note = f"{section} {key}: {property_path} {json.dumps(old)} -> {json.dumps(value)}"
+    return _register_mapping(app_id, version, base, section, key, mapping, note)
+
+
+@mcp.tool()
+def preview_replace_process_mapping(app_id: str, version: str, section: str, key: str, mapping_json: str) -> str:
+    """Preview creating or replacing a whole mapping. Read an existing mapping of the same
+    section first and follow its shape. Writes nothing."""
+    base = _load_process(app_id, version)
+    _check_mapping_key(base, section, key)
+    mapping = json.loads(mapping_json)
+    needed = "className" if section == "activityPlugins" else "type"
+    if not isinstance(mapping, dict) or needed not in mapping:
+        raise RuntimeError(f"mapping_json must be an object with '{needed}'.")
+    return _register_mapping(app_id, version, base, section, key, mapping, f"set {section} {key}")
+
+
+def _post_process_save(app_id: str, version: str, base: dict, new: dict) -> None:
+    """Send the design with a change list naming mappings only. Joget deploys the workflow
+    only when the list has "xpdl", which this never does."""
+    delta = _mapping_delta(base, new)
+    assert set(delta) <= set(MAPPING_SECTIONS)
+    parts = urlsplit(BASE_URL)
+    url = f"{BASE_URL}/{_fmt('process_save', app_id=app_id, version=version)}"
+    headers = {
+        "Origin": f"{parts.scheme}://{parts.netloc}",
+        "Referer": f"{BASE_URL}/{_fmt('process_page', app_id=app_id, version=version)}",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    files = {
+        "jsonFile": ("blob", json.dumps(new, separators=(",", ":")).encode(), "text/plain"),
+        "diffFile": ("blob", json.dumps(delta, separators=(",", ":")).encode(), "text/plain"),
+    }
+    with httpx.Client(auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=120, follow_redirects=False) as client:
+        r = client.post(url, files=files, headers=headers)
+    if r.status_code >= 300:
+        raise RuntimeError(f"Save failed: HTTP {r.status_code}: {r.text[:500]}")
+    try:
+        body = r.json()
+    except ValueError:
+        raise RuntimeError(f"Save returned a non-JSON reply: {r.text[:300]}")
+    if body.get("success") is not True:
+        raise RuntimeError(f"Joget did not report success: {str(body.get('error') or body)[:500]}")
+
+
 def _post_save(kind: str, app_id: str, version: str, item_id: str, defn: dict) -> dict:
     parts = urlsplit(BASE_URL)
     origin = f"{parts.scheme}://{parts.netloc}"
@@ -946,7 +1096,7 @@ def apply_change(change_id: str) -> str:
         raise RuntimeError("This change expired. Run the preview again.")
     kind, app_id, version, item_id = ch["kind"], ch["app_id"], ch["version"], ch["item_id"]
 
-    current = _load_definition(f"{kind}_page", app_id, version, item_id)
+    current = _load(kind, app_id, version, item_id)
     if _canon(current) != ch["base_canon"]:
         raise RuntimeError(f"The {kind} changed in Joget after the preview. Nothing was saved. Run the preview again.")
 
@@ -961,8 +1111,11 @@ def apply_change(change_id: str) -> str:
         backup = BACKUP_DIR / app_id / f"{stem}__v{version}__{stamp}-{counter}.json"
     backup.write_text(json.dumps(current, indent=2), encoding="utf-8")
 
-    _post_save(kind, app_id, version, item_id, ch["new"])
-    after = _load_definition(f"{kind}_page", app_id, version, item_id)
+    if kind == "process":
+        _post_process_save(app_id, version, ch["base"], ch["new"])
+    else:
+        _post_save(kind, app_id, version, item_id, ch["new"])
+    after = _load(kind, app_id, version, item_id)
     verified = _canon(after) == _canon(ch["new"])
     _audit(
         {
@@ -998,7 +1151,7 @@ def list_backups(app_id: str = "", item_id: str = "") -> str:
     for f in files:
         if app_id and f.parent.name != app_id:
             continue
-        prefixes = tuple(f"{p}{item_id}__" for p in ("", "datalist.", "userview."))
+        prefixes = tuple(f"{p}{item_id}__" for p in ("", "datalist.", "userview.", "process."))
         if item_id and not f.name.startswith(prefixes):
             continue
         out.append(str(f.relative_to(BACKUP_DIR)))
@@ -1018,12 +1171,15 @@ def preview_restore_backup(backup_file: str) -> str:
         raise RuntimeError("Unrecognised backup file name.")
     stem = m["stem"]
     kind, item_id = "form", stem
-    for prefix in ("datalist", "userview"):
+    for prefix in ("datalist", "userview", "process"):
         if stem.startswith(prefix + "."):
             kind, item_id = prefix, stem[len(prefix) + 1:]
     app_id, version = path.parent.name, m["version"]
     new = json.loads(path.read_text(encoding="utf-8"))
-    base = _load_definition(f"{kind}_page", app_id, version, item_id)
+    base = _load(kind, app_id, version, item_id)
+    if kind == "process":  # put back the mappings only; the flow stays as it is now
+        saved, new = new, copy.deepcopy(base)
+        new.update({s: saved.get(s) or {} for s in MAPPING_SECTIONS if s in saved or s in base})
     return _register_change(app_id, version, item_id, base, new, f"restore from {backup_file}", kind=kind)
 
 
