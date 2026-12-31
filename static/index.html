@@ -527,7 +527,9 @@ function approval(data) {
   const isAction = data.diff.startsWith("action_id:");
   const card = add("gate", "");
   const head = add("", "", card, "header");
-  add("", isAction ? "Run this in Joget? It cannot be undone." : "Save this change to Joget?", head, "h2");
+  const isFile = /^target: plugin /m.test(data.diff.split("\n\n")[0]);
+  add("", isAction ? "Run this in Joget? It cannot be undone."
+        : isFile ? "Write this file on your computer?" : "Save this change to Joget?", head, "h2");
   const body = add("", "", card);
   // Change previews have a header, a blank line, then the diff. Action previews are all header.
   const blank = data.diff.indexOf("\n\n");

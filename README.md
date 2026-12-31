@@ -1,6 +1,6 @@
 # Joget MCP server
 
-Lets an AI assistant read a Joget DX app and make guarded changes to forms, datalists and userviews through MCP.
+Lets an AI assistant read a Joget DX app and make guarded changes to forms, datalists, userviews and processes, create new apps and forms, and write plugin code, through MCP.
 
 ## Start (for each developer)
 
@@ -20,7 +20,9 @@ After a `git pull`, just start it the same way.
 | Datalists | `find_datalists`, `list_datalists`, `get_datalist_definition` |
 | Userviews | `list_userviews`, `get_userview_definition`, `list_userview_menus`, `get_userview_menu` |
 | Processes (mappings) | `get_process_design`, `get_process_part`, `preview_set_process_mapping`, `preview_replace_process_mapping` |
-| Process flow | `preview_set_route_condition`, `preview_rename_step`, `preview_insert_step`, `preview_remove_step` |
+| Process flow | `preview_set_route_condition`, `preview_rename_step`, `preview_insert_step`, `preview_remove_step`, `preview_add_branch` |
+| New items | `preview_create` (app, form, datalist, userview) |
+| Plugin code | `read_plugin_file`, `preview_plugin_file` |
 | Cases and tasks | `list_running_cases`, `list_my_tasks`, `get_task`, `get_case_variables`, `preview_start_case`, `preview_complete_task`, `run_case_action` |
 | Explore | `get_definition_part`, `joget_get` |
 | Preview a change | `preview_set_form_property`, `preview_add_form_element`, `preview_replace_form_element`, `preview_replace_form`, `preview_set_datalist_property`, `preview_replace_datalist`, `preview_set_menu_property`, `preview_set_userview_property`, `preview_replace_menu`, `preview_add_menu` |
@@ -32,7 +34,19 @@ After a `git pull`, just start it the same way.
 2. After you approve, `apply_change` checks the item is unchanged, writes a backup, saves and reads it back.
 3. To undo, use `list_backups`, then `preview_restore_backup`, then `apply_change`.
 
-Tested against Joget DX 9 forms. Datalists are less tested. Userview and process mapping saves have not yet been tried against a live server. Flow changes redeploy the workflow; they cannot add or remove branches and have not been tried live.
+Tested against Joget DX 9 forms. Datalists are less tested. Userview and process mapping saves have not yet been tried against a live server. Flow changes redeploy the workflow as a new process version. Branches can be added but not removed, except by restoring a backup. Flow changes have not been tried live.
+
+## Keys and passwords
+
+Values that look like keys or passwords are replaced with `__SECRET_...__` before the AI model reads them. When the model sends a placeholder back in a change, the real value is put back on your machine. This catches common shapes (fields named password, token, API key and so on, bearer tokens, passwords inside connection addresses). It is not a guarantee: a secret stored under an unrelated name still reaches the model. Your own task text and Jira ticket text are not masked, so don't put secrets in them.
+
+## New apps and forms
+
+`preview_create` adds an empty app, form, datalist or userview; fill it with the other preview tools. A new app gets version 1. It cannot delete anything, so remove unwanted items in Joget. Not yet tried against a live server.
+
+## Plugin code
+
+The agent writes Java, XML and similar source files into `~/joget-plugins/<plugin>/` on your machine (change with `JOGET_PLUGIN_DIR`), after you approve the diff. It does not compile, test or upload them. Read the code, build it with Maven and upload the jar yourself: a plugin runs with full access to the Joget server.
 
 ## Several projects
 
