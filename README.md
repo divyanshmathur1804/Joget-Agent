@@ -7,8 +7,8 @@ Lets an AI assistant read a Joget DX app and make guarded changes to forms and d
 | Group | Tools |
 |---|---|
 | Apps | `list_apps`, `list_app_versions`, `joget_server_info` |
-| Forms | `list_forms`, `list_form_columns`, `get_form_definition`, `get_form_element` |
-| Datalists | `list_datalists`, `get_datalist_definition` |
+| Forms | `find_forms`, `list_forms`, `list_form_columns`, `get_form_definition`, `get_form_element` |
+| Datalists | `find_datalists`, `list_datalists`, `get_datalist_definition` |
 | Userviews (read only) | `list_userviews`, `get_userview_definition` |
 | Explore | `get_definition_part`, `joget_get` |
 | Preview a change | `preview_set_form_property`, `preview_add_form_element`, `preview_replace_form_element`, `preview_replace_form`, `preview_set_datalist_property`, `preview_replace_datalist` |

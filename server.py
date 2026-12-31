@@ -269,6 +269,57 @@ def list_userviews(app_id: str, version: str, rows: int = 200) -> str:
     return _get(_fmt("userviews", app_id=app_id, version=version), {"rows": rows})
 
 
+MAX_PAGES = 100
+MAX_MATCHES = 40
+
+
+def _all_items(path: str) -> list[dict]:
+    """Every entry of a console list, page by page. Stops when a page brings nothing new."""
+    items: list[dict] = []
+    seen: set[str] = set()
+    for _ in range(MAX_PAGES):
+        body = _request(path, {"start": len(items), "rows": 500}).json()
+        data = body.get("data") or []
+        if isinstance(data, dict):  # Joget returns a single item without the array
+            data = [data]
+        new = [d for d in data if json.dumps(d, sort_keys=True) not in seen]
+        if not new:
+            break
+        seen.update(json.dumps(d, sort_keys=True) for d in new)
+        items += new
+    return items
+
+
+def _find(path: str, query: str) -> str:
+    """Entries whose text contains every word of the query, ignoring case."""
+    words = query.lower().split()
+    if not words:
+        raise RuntimeError("Give at least one word to search for.")
+    items = _all_items(path)
+    matches = []
+    for item in items:
+        text = " ".join(str(v) for v in item.values() if isinstance(v, (str, int))).lower()
+        if all(w in text for w in words):
+            matches.append({k: v for k, v in item.items() if v not in ("", None)})
+    return json.dumps(
+        {"searched": len(items), "matched": len(matches), "matches": matches[:MAX_MATCHES]},
+        separators=(",", ":"),
+    )
+
+
+@mcp.tool()
+def find_forms(app_id: str, version: str, query: str) -> str:
+    """Search an app's forms by words in the id, name or table name. Prefer this to
+    list_forms: large apps have hundreds of forms. All words must match."""
+    return _find(_fmt("forms", app_id=app_id, version=version), query)
+
+
+@mcp.tool()
+def find_datalists(app_id: str, version: str, query: str) -> str:
+    """Search an app's datalists by words in the id or name. All words must match."""
+    return _find(_fmt("datalists", app_id=app_id, version=version), query)
+
+
 @mcp.tool()
 def list_form_columns(app_id: str, version: str, form_id: str) -> str:
     """List the columns (fields) of a form's table."""

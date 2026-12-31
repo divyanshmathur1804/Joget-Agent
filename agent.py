@@ -37,7 +37,7 @@ PREFIX = "mcp__joget__"
 # purpose, because it can call any Joget URL with the admin login.
 SAFE_TOOLS = [
     "joget_server_info", "list_apps", "list_app_versions", "list_forms", "list_datalists",
-    "list_userviews", "list_form_columns", "get_form_definition", "get_form_element",
+    "list_userviews", "find_forms", "find_datalists", "list_form_columns", "get_form_definition", "get_form_element",
     "get_datalist_definition", "get_userview_definition", "get_definition_part",
     "preview_set_form_property", "preview_add_form_element", "preview_replace_form_element",
     "preview_replace_form", "preview_set_datalist_property", "preview_replace_datalist",
@@ -46,6 +46,9 @@ SAFE_TOOLS = [
 
 SYSTEM_PROMPT = """You make changes to a Joget DX app using the joget tools.
 Find the app, version and item yourself; ask only if more than one could be meant.
+To find a form or list, use find_forms or find_datalists with one or two distinctive
+words, and try other words if nothing matches. Use list_forms or list_datalists only
+when the user asks to see everything.
 Read the current definition, then use a preview_* tool, then call apply_change with its
 change id. The program shows the user the diff and asks them to approve apply_change,
 so do not ask for approval in text. If they decline, do not retry unless they ask.
