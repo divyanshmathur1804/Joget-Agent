@@ -6,3 +6,4 @@ starlette>=0.37
 uvicorn>=0.30
 websockets>=12
 cryptography>=42
+openpyxl>=3.1

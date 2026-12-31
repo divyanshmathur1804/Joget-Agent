@@ -1335,10 +1335,11 @@ def forget(note_id: str) -> str:
 
 
 @mcp.tool()
-def apply_change(change_id: str) -> str:
+def apply_change(change_id: str, summary: str = "") -> str:
     """Apply a previewed change (form, datalist or userview). Only call this after the user has seen
     the diff and agreed. Re-checks the item is unchanged since the preview, writes a backup,
-    saves, then reads it back to verify."""
+    saves, then reads it back to verify. summary is one plain line for the developer's
+    timesheet: the screen or field and what changed for the user, not JSON names."""
     if not ALLOW_WRITE:
         raise RuntimeError("Writes are disabled. Set JOGET_ALLOW_WRITE=true in the server's environment to enable them.")
     ch = _pending.get(change_id)
@@ -1380,6 +1381,7 @@ def apply_change(change_id: str) -> str:
             "version": version,
             "item": item_id,
             "change": ch["note"],
+            "summary": " ".join(str(summary).split())[:200],
             "backup": str(backup),
             "verified": verified,
         }

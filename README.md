@@ -2,6 +2,15 @@
 
 Lets an AI assistant read a Joget DX app and make guarded changes to forms, datalists and userviews through MCP.
 
+## Start (for each developer)
+
+1. Install Python 3.10 or newer, and clone this repository.
+2. Mac: double-click `start.command`. Windows: double-click `start.bat`.
+3. The first time, it installs what it needs and asks for your Claude API key.
+4. Connect your VPN if the Joget server needs it, then add your project in the browser.
+
+After a `git pull`, just start it the same way.
+
 ## Tools
 
 | Group | Tools |
@@ -97,3 +106,12 @@ python -m unittest discover tests
 - Name lists (`cache.json`): forms, datalists and userview menus, kept for an hour and cleared after a save. Only used for searching; previews and saves read the current definition.
 
 Both are plain files in the project's backup folder and are deleted when you remove the project on the web page. Notes are sent to the Claude API with the conversation. They are not encrypted, so do not put passwords or customer data in them.
+
+## Monthly timesheet
+
+On the projects page, open **Monthly timesheet**, choose a month, type your name and any holidays, and download the Excel file (`UNCIA_TIMESHEET_<MONTH>_<YEAR>.xlsx`, it also opens in Google Sheets). Columns: Date, Task Details, Hours, Total.
+
+- Tasks are the changes saved through this web page and the Jira tickets worked on. Manual edits in Joget, testing, analysis, the command-line agent and case actions are not included.
+- Every day of the month is listed. Weekends without work say Week Off; other days without recorded work are blank for you to fill in.
+- Each day with work is 8 hours, split in half hours between that day's tasks across all projects. Check it before you submit it.
+- Tickets are recorded from the day this feature was installed. It covers only your own computer and account. Removing a project removes its work from the timesheet.

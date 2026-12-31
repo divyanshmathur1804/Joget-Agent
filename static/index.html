@@ -44,7 +44,7 @@
   .box { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px; margin-top: 16px; }
   label { display: block; margin: 14px 0 4px; font-weight: 600; }
   .hint { display: block; font-weight: 400; color: var(--muted); font-size: 13px; }
-  input:not([type=checkbox]), textarea { width: 100%; padding: 10px 12px; font: inherit; color: inherit;
+  input:not([type=checkbox]), select, textarea { width: 100%; padding: 10px 12px; font: inherit; color: inherit;
     background: var(--paper); border: 1px solid var(--line); border-radius: 8px; }
   button { font: inherit; font-weight: 600; color: inherit; background: var(--panel); padding: 9px 16px;
     border-radius: 8px; border: 1px solid var(--line); cursor: pointer; }
@@ -93,7 +93,7 @@
   #ask { max-width: 800px; margin: 0 auto; padding: 14px 28px; }
   #ask .row { flex-wrap: nowrap; align-items: stretch; }
   #ticket { width: 120px !important; flex: none; }
-  #memory summary { cursor: pointer; font-weight: 600; }
+  #timesheet summary, #memory summary { cursor: pointer; font-weight: 600; }
   #memory .row { margin: 8px 0; flex-wrap: nowrap; }
   .card-text { min-height: 180px; }
   [hidden] { display: none !important; }
@@ -152,6 +152,20 @@
           <p><button class="main" id="go">Test and save</button></p>
         </form>
       </div>
+      <details class="box" id="timesheet">
+        <summary>Monthly timesheet</summary>
+        <p class="muted">Built from the changes the agent saved and the Jira tickets you worked on. Each day with work is 8 hours, split between that day's tasks. Blank days are yours to fill in.</p>
+        <form id="sheet-form">
+          <label for="month">Month</label><input id="month" type="month" required>
+          <label for="sheet-project">Project</label><select id="sheet-project"></select>
+          <label for="sheet-name">Your name <span class="hint">Used as the sheet name</span></label>
+          <input id="sheet-name" required maxlength="31" autocomplete="name">
+          <label for="holidays">Holidays this month <span class="hint">Day numbers, such as 25. Saturdays and Sundays are already marked Week Off.</span></label>
+          <input id="holidays" inputmode="numeric" autocomplete="off">
+          <p><button class="main">Show timesheet</button></p>
+        </form>
+        <div id="sheet" class="reply" aria-live="polite"></div>
+      </details>
       <div class="box">
         <h2>Jira <span class="muted" style="font-weight:400">(optional)</span></h2>
         <div id="jira-on" class="row" hidden><span id="jira-who" class="grow"></span><button id="jira-off">Disconnect</button></div>
@@ -309,6 +323,15 @@ async function home() {
   $("add").hidden = projects.length > 0;
   $("show-add").hidden = projects.length === 0;
   $("list").replaceChildren();
+  $("sheet").replaceChildren();
+  $("sheet-project").replaceChildren();
+  add("", "All projects", $("sheet-project"), "option").value = "";
+  for (const p of projects) add("", p.name, $("sheet-project"), "option").value = p.id;
+  if (!$("sheet-name").value) try { $("sheet-name").value = localStorage.getItem("sheet-name") || ""; } catch {}
+  if (!$("month").value) {
+    const now = new Date();
+    $("month").value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  }
   for (const p of projects) {
     const card = add("box", "", $("list"));
     const top = add("row", "", card);
@@ -349,6 +372,36 @@ $("note-form").onsubmit = async e => {
   e.preventDefault();
   say("");
   if (await memoryCall("POST", { text: $("note").value })) $("note").value = "";
+};
+
+// ---- timesheet ---------------------------------------------------------------
+$("sheet-form").onsubmit = async e => {
+  e.preventDefault();
+  say("");
+  const query = new URLSearchParams({ month: $("month").value, project: $("sheet-project").value,
+                                      name: $("sheet-name").value, holidays: $("holidays").value });
+  try { localStorage.setItem("sheet-name", $("sheet-name").value); } catch {}
+  let entries;
+  try { entries = await api(`/api/timesheet?${query}`); }
+  catch (error) { formError(error); return; }
+  $("sheet").replaceChildren();
+  if (!entries.some(x => x.hours))
+    add("muted", "No saved changes or tickets recorded for this month. You can still download the blank sheet.", $("sheet"), "p");
+  const table = add("", "", $("sheet"), "table");
+  const head = add("", "", table, "tr");
+  for (const name of ["Date", "Task", "Hours", "Total"]) add("", name, head, "th");
+  const totals = {};
+  for (const entry of entries) if (entry.hours) totals[entry.date] = (totals[entry.date] || 0) + entry.hours;
+  entries.forEach((entry, i) => {
+    const row = add("", "", table, "tr");
+    add("", entry.date, row, "td");
+    add("", entry.task, row, "td");
+    add("", entry.hours ?? "", row, "td");
+    add("", entries[i + 1]?.date === entry.date ? "" : totals[entry.date] ?? "", row, "td");
+  });
+  add("", `Month total: ${entries.reduce((sum, x) => sum + (x.hours || 0), 0)} hours`, $("sheet"), "p");
+  const link = add("", "Download for Excel or Google Sheets", $("sheet"), "a");
+  link.href = `/api/timesheet?${query}&format=xlsx`;
 };
 
 // ---- chat --------------------------------------------------------------------

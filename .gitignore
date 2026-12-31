@@ -16,3 +16,4 @@ audit.jsonl
 # Local copies and unrelated project code
 *.bak
 *.java
+*.xlsx

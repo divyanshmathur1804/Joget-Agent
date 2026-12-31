@@ -15,7 +15,7 @@ import httpx
 import uvicorn
 from claude_agent_sdk import AssistantMessage, ClaudeSDKClient, ResultMessage, TextBlock, ToolUseBlock
 from starlette.applications import Starlette
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -23,6 +23,7 @@ import agent
 import jira
 import memory
 import store
+import timesheet as sheets
 
 COOKIE = "session"
 HOST, PORT = "127.0.0.1", 8000
@@ -111,7 +112,7 @@ async def run_tasks(settings, approvals, tasks: asyncio.Queue, send) -> None:
     try:
         async with ClaudeSDKClient(options=agent.build_options(settings, approvals)) as client:
             while True:
-                prompt, ticket = await tasks.get()
+                prompt, ticket, summary = await tasks.get()
                 saved_before, ran_before, reply = len(approvals.saves), len(approvals.runs), ""
                 await client.query(prompt)
                 async for message in client.receive_response():
@@ -123,8 +124,10 @@ async def run_tasks(settings, approvals, tasks: asyncio.Queue, send) -> None:
                             elif isinstance(block, ToolUseBlock):
                                 await send({"type": "step", "text": block.name.removeprefix(agent.PREFIX)})
                     elif isinstance(message, ResultMessage):
+                        saves = approvals.saves[saved_before:]
+                        if ticket and (saves or not message.is_error):  # for the timesheet
+                            sheets.log_ticket(memory.folder(settings["JOGET_PROJECT_ID"]), ticket, summary, saves)
                         if ticket and not message.is_error:
-                            saves = approvals.saves[saved_before:]
                             await send({"type": "draft", "key": ticket, "saved": len(saves),
                                         "comment": draft_comment(reply, saves, approvals.runs[ran_before:])})
                         await send({"type": "done", "error": message.is_error,
@@ -181,9 +184,9 @@ async def session(socket: WebSocket) -> None:
                         await socket.send_json({"type": "done", "error": False, "cost": None})
                         continue
                     await socket.send_json({"type": "ticket", **ticket})
-                    tasks.put_nowait((ticket_prompt(ticket, text), ticket["key"]))
+                    tasks.put_nowait((ticket_prompt(ticket, text), ticket["key"], ticket["summary"]))
                 elif text:
-                    tasks.put_nowait((text, None))
+                    tasks.put_nowait((text, None, ""))
             elif kind == "answer":
                 approvals.answer(str(message.get("id")), message.get("ok") is True)
     except WebSocketDisconnect:
@@ -308,6 +311,29 @@ async def project_memory(request):
 
 
 @api
+async def timesheet(request):
+    """The logged-in developer's own month, as rows or (format=xlsx) as an Excel file."""
+    user_id = current_user(request)
+    month = request.query_params.get("month", "")
+    only = request.query_params.get("project", "")
+    projects = []
+    for p in store.list_projects(user_id):
+        saved = store.get_project(user_id, p["id"])
+        folder = memory.folder(project_settings({}, saved, user_id)["JOGET_PROJECT_ID"])
+        projects.append({"id": p["id"], "name": p["name"], "folder": folder})
+    if only and only not in [str(p["id"]) for p in projects]:
+        raise ValueError("Project not found.")
+    entries = sheets.calendar(sheets.rows(projects, month, int(only) if only else None), month,
+                              request.query_params.get("holidays", ""))
+    if request.query_params.get("format") != "xlsx":
+        return JSONResponse(entries)
+    return Response(
+        sheets.to_xlsx(entries, request.query_params.get("name", "")),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{sheets.filename(month)}"'})
+
+
+@api
 async def jira_account(request):
     if request.method == "GET":
         account = store.get_jira(current_user(request))
@@ -349,6 +375,7 @@ app = Starlette(routes=[
     Route("/api/projects", projects, methods=["GET", "POST"]),
     Route("/api/projects/{project_id:int}", project, methods=["PATCH", "DELETE"]),
     Route("/api/projects/{project_id:int}/memory", project_memory, methods=["GET", "POST", "DELETE"]),
+    Route("/api/timesheet", timesheet),
     Route("/api/jira", jira_account, methods=["GET", "POST", "DELETE"]),
     Route("/api/jira/comment", jira_comment, methods=["POST"]),
     WebSocketRoute("/ws", session),

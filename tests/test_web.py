@@ -136,6 +136,16 @@ class Web(unittest.TestCase):
         left = alice.request("DELETE", url, json={"id": notes[0]["id"]}, headers=GOOD).json()
         self.assertEqual(left, [])
 
+    def test_timesheet_shows_only_your_own_work(self):
+        alice, bob = self.user("a@x.test"), self.user("b@x.test")
+        project = self.add(alice)
+        url = "/api/timesheet?month=2026-12"
+        self.assertFalse(any(d["hours"] for d in alice.get(url, headers=GOOD).json()))
+        self.assertEqual(bob.get(f"{url}&project={project}", headers=GOOD).status_code, 400)
+        reply = alice.get(url + "&format=xlsx", headers=GOOD)
+        self.assertIn("UNCIA_TIMESHEET_DECEMBER_2026.xlsx", reply.headers["content-disposition"])
+        self.assertEqual(TestClient(web.app, base_url=f"http://{HOST}").get(url).status_code, 403)
+
     def test_wrong_password_and_duplicate_email(self):
         client = self.user()
         for path, password in (("/api/login", "wrong-password"), ("/api/signup", "long-enough")):

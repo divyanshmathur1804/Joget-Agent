@@ -82,6 +82,9 @@ class TicketFlow(unittest.TestCase):
                 draft = ws.receive_json()
                 self.assertEqual((draft["type"], draft["saved"]), ("draft", 0))
             post.assert_not_awaited()
+            month = web.sheets.datetime.now().strftime("%Y-%m")
+            rows = client.get(f"/api/timesheet?month={month}", headers=GOOD).json()
+            self.assertEqual([(r["task"], r["hours"]) for r in rows if r["hours"]], [("ABC-1 S", 8)])
             client.post("/api/jira/comment", json={"key": "ABC-1", "comment": "ok"}, headers=GOOD)
             post.assert_awaited_once()
 
