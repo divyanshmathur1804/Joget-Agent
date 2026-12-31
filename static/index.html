@@ -280,7 +280,7 @@ const FIXES = [
   [/wrong email or password/i, "Check the spelling, or choose Create account if you are new."],
   [/already has an account/i, "Choose Log in instead."],
   [/jira refused|does not exist or you do not have access/i, "Check that the ticket opens in your browser with the same Jira site and email."],
-  [/ANTHROPIC|credit|rate limit|overloaded/i, "Check the Claude API key in .env and your balance in the Claude Console."],
+  [/ANTHROPIC|OPENAI|api key|credit|quota|rate limit|overloaded|authentication/i, "Check the API key in .env and the balance of the account it belongs to."],
   [/agent stopped/i, "Go back to projects and open it again."],
 ];
 function fail(text, parent) {
@@ -591,6 +591,7 @@ let connected = false, drafted = false;
 function onMessage(event) {
   const data = JSON.parse(event.data);
   if (data.type === "connected") {
+    $("project-mode").textContent += ` Using ${data.model}: what it reads from your app is sent to ${data.model === "OpenAI" ? "OpenAI" : "Anthropic"}.`;
     connected = true;
     setBusy(false);
     $("task").focus();

@@ -17,11 +17,17 @@ if ! cmp -s requirements.txt .venv/installed.txt; then
   cp requirements.txt .venv/installed.txt
 fi
 
-if [ -z "$ANTHROPIC_API_KEY" ] && ! grep -qs '^ANTHROPIC_API_KEY=.' .env; then
-  echo "Paste your Claude API key and press Enter. It stays hidden and is saved in .env on this computer."
+if ! grep -qsE '^(ANTHROPIC|OPENAI)_API_KEY=.' .env; then
+  read -r -p "Which AI key do you have? 1 = Claude, 2 = OpenAI: " choice
+  case "$choice" in
+    1) name=ANTHROPIC_API_KEY ;;
+    2) name=OPENAI_API_KEY ;;
+    *) stop "Type 1 or 2." ;;
+  esac
+  echo "Paste the key and press Enter. It stays hidden and is saved in .env on this computer."
   read -r -s key
   [ -n "$key" ] || stop "No key entered."
-  (umask 077; printf '\nANTHROPIC_API_KEY=%s\n' "$key" >> .env)
+  (umask 077; printf '\n%s=%s\n' "$name" "$key" >> .env)
 fi
 
 echo "Joget Agent is at http://127.0.0.1:8000 . Connect your VPN if the project needs it."

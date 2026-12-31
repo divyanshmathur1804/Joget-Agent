@@ -182,6 +182,18 @@ def load_settings(
     return values
 
 
+def provider(settings: dict[str, str]) -> str:
+    """"anthropic" or "openai": AGENT_PROVIDER if set, otherwise whichever key there is."""
+    chosen = settings.get("AGENT_PROVIDER", "").lower()
+    if not chosen:
+        chosen = "openai" if settings.get("OPENAI_API_KEY") and not settings.get("ANTHROPIC_API_KEY") else "anthropic"
+    if chosen not in ("anthropic", "openai"):
+        raise ValueError("AGENT_PROVIDER in .env must be anthropic or openai.")
+    if not settings.get(f"{chosen.upper()}_API_KEY"):
+        raise ValueError(f"Add {chosen.upper()}_API_KEY to the .env file.")
+    return chosen
+
+
 READ_ONLY_PROMPT = """
 Saving is turned off for this project. Prepare the preview, but do not call apply_change.
 Show what would change and say: turn on saving for this project on the project page

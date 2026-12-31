@@ -6,7 +6,7 @@ Lets an AI assistant read a Joget DX app and make guarded changes to forms, data
 
 1. Install Python 3.10 or newer, and clone this repository.
 2. Mac: double-click `start.command`. Windows: double-click `start.bat`.
-3. The first time, it installs what it needs and asks for your Claude API key.
+3. The first time, it installs what it needs and asks whether you use Claude or OpenAI, and for that API key.
 4. Connect your VPN if the Joget server needs it, then add your project in the browser.
 
 After a `git pull`, just start it the same way.
@@ -115,3 +115,8 @@ On the projects page, open **Monthly timesheet**, choose a month, type your name
 - Every day of the month is listed. Weekends without work say Week Off; other days without recorded work are blank for you to fill in.
 - Each day with work is 8 hours, split in half hours between that day's tasks across all projects. Check it before you submit it.
 - Tickets are recorded from the day this feature was installed. It covers only your own computer and account. Removing a project removes its work from the timesheet.
+
+## Claude or OpenAI
+
+The web app works with either. Put `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in `.env`; with both, set `AGENT_PROVIDER` to `anthropic` or `openai`. `OPENAI_MODEL` changes the OpenAI model (default `gpt-6.2-sol`). The approval rules are the same. App definitions read during a task are sent to whichever provider you use, so check that the client allows it. The command-line agent (`agent.py`) uses Claude only, and no cost is shown for OpenAI.
+

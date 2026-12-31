@@ -2,7 +2,7 @@
 
     python web.py        then open http://127.0.0.1:8000
 
-Needs ANTHROPIC_API_KEY in .env. Users sign up, then save Joget projects; see store.py
+Needs ANTHROPIC_API_KEY or OPENAI_API_KEY in .env. Users sign up, then save Joget projects; see store.py
 for how passwords are kept. It listens on 127.0.0.1 only. Before putting it on a
 network it needs HTTPS, sign-up and login limits, and checks on which URLs it may call.
 """
@@ -22,6 +22,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 import agent
 import jira
 import memory
+import openai_agent
 import store
 import timesheet as sheets
 
@@ -107,10 +108,16 @@ def draft_comment(reply: str, saves: list[dict], runs: list[dict] = []) -> str:
     return f"{reply.strip()}\n\n{facts}\nNot yet tested in the running app."
 
 
+def make_client(settings, approvals):
+    if agent.provider(settings) == "openai":
+        return openai_agent.OpenAIClient(settings, approvals)
+    return ClaudeSDKClient(options=agent.build_options(settings, approvals))
+
+
 async def run_tasks(settings, approvals, tasks: asyncio.Queue, send) -> None:
-    """Owns one Claude session: the SDK client must stay inside a single asyncio task."""
+    """Owns one model session: the client must stay inside a single asyncio task."""
     try:
-        async with ClaudeSDKClient(options=agent.build_options(settings, approvals)) as client:
+        async with make_client(settings, approvals) as client:
             while True:
                 prompt, ticket, summary = await tasks.get()
                 saved_before, ran_before, reply = len(approvals.saves), len(approvals.runs), ""
@@ -163,14 +170,15 @@ async def session(socket: WebSocket) -> None:
                 try:
                     project = store.get_project(user_id, message.get("project_id"))
                     settings = project_settings(
-                        agent.load_settings(required=("ANTHROPIC_API_KEY",)), project, user_id)
+                        agent.load_settings(required=()), project, user_id)
+                    model = "OpenAI" if agent.provider(settings) == "openai" else "Claude"
                     await check_login(settings)
                 except (ValueError, SystemExit) as exc:
                     await socket.send_json({"type": "error", "text": str(exc)})
                     continue
                 worker = asyncio.create_task(run_tasks(settings, approvals, tasks, socket.send_json))
                 await socket.send_json({"type": "connected", "url": settings["JOGET_BASE_URL"],
-                                        "writes": settings["JOGET_ALLOW_WRITE"] == "true"})
+                                        "writes": settings["JOGET_ALLOW_WRITE"] == "true", "model": model})
             elif kind == "task" and worker:
                 text = str(message.get("text", "")).strip()
                 if message.get("ticket"):
