@@ -73,6 +73,10 @@ PATHS = {
     "datalist_save": "web/console/app/{app_id}/{version}/datalist/builderSave/{item_id}",
     # From Joget's UserviewBuilderWebController; same upload as above. Not yet tried live.
     "userview_save": "web/console/app/{app_id}/{version}/userview/builderSave/{item_id}",
+    # From Joget's ProcessBuilderWebController. One design per app version. Read only for now.
+    "process_json": "web/json/console/app/{app_id}/{version}/process/builder/json",
+    "process_json_console": "web/console/app/{app_id}/{version}/process/builder/json",
+    "process_page": "web/console/app/{app_id}/{version}/process/builder",
 }
 
 FORM_CLASS = "org.joget.apps.form.model.Form"
@@ -794,6 +798,105 @@ def preview_add_menu(
     menus.insert(index + 1, menu)
     return _register_change(app_id, version, userview_id, base, new,
                             f"add menu {_menu_id(menu)} after {after_menu_id}", kind="userview")
+
+
+# ---- process design (read only) ----------------------------------------------
+
+MAPPING_SECTIONS = ("activityForms", "activityPlugins", "participants")
+
+
+def _load_process(app_id: str, version: str) -> dict:
+    errors = []
+    for key in ("process_json", "process_json_console"):
+        try:
+            data = _request(_fmt(key, app_id=app_id, version=version)).json()
+            break
+        except (RuntimeError, ValueError) as exc:
+            errors.append(str(exc)[:200])
+    else:
+        raise RuntimeError("Could not read the process design. " + " | ".join(errors))
+    if not isinstance(data, dict) or "xpdl" not in data:
+        raise RuntimeError(f"Unexpected process design reply. Top-level keys: {list(data)[:10]}")
+    return data
+
+
+def _attr(node: dict, name: str):
+    """XML attributes converted to JSON may or may not carry a prefix."""
+    for key in (name, "-" + name, "@" + name):
+        if key in node:
+            return node[key]
+    return None
+
+
+def _as_list(value) -> list:
+    return value if isinstance(value, list) else [value] if value else []
+
+
+def _children(node: Any, group: str, item: str) -> list[dict]:
+    """Every <item> found inside any <group> element below node."""
+    found: list[dict] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == group and isinstance(value, dict):
+                found += [v for v in _as_list(value.get(item)) if isinstance(v, dict)]
+            else:
+                found += _children(value, group, item)
+    elif isinstance(node, list):
+        for value in node:
+            found += _children(value, group, item)
+    return found
+
+
+@mcp.tool()
+def get_process_design(app_id: str, version: str, process_id: str = "") -> str:
+    """Read process design. Without process_id: the list of processes. With it: that
+    process's activities, routes (with conditions) and the form, plugin and participant
+    mappings, whose keys are processId::activityId (or ::participantId). Read only."""
+    data = _load_process(app_id, version)
+    processes = _children(data["xpdl"], "WorkflowProcesses", "WorkflowProcess")
+    if not process_id:
+        return json.dumps([{
+            "id": _attr(p, "Id"), "name": _attr(p, "Name"),
+            "activities": len(_children(p, "Activities", "Activity")),
+        } for p in processes], separators=(",", ":"))
+
+    proc = next((p for p in processes if _attr(p, "Id") == process_id), None)
+    if proc is None:
+        raise RuntimeError(f"No process '{process_id}'. Call without process_id to list them.")
+    activities = []
+    for a in _children(proc, "Activities", "Activity"):
+        entry = {"id": _attr(a, "Id"), "name": _attr(a, "Name"), "performer": a.get("Performer"),
+                 "kind": [k for k in ("Route", "Implementation", "Event", "BlockActivity") if k in a]}
+        implementation = a.get("Implementation")
+        if isinstance(implementation, dict):
+            entry["implementation"] = [k for k in implementation if not k.startswith(("-", "#"))]
+        activities.append({k: v for k, v in entry.items() if v})
+    routes = []
+    for t in _children(proc, "Transitions", "Transition"):
+        route = {"id": _attr(t, "Id"), "from": _attr(t, "From"), "to": _attr(t, "To"),
+                 "name": _attr(t, "Name"), "condition": t.get("Condition")}
+        routes.append({k: v for k, v in route.items() if v})
+    out = {"id": process_id, "name": _attr(proc, "Name"), "activities": activities, "routes": routes}
+    for section in MAPPING_SECTIONS:
+        out[section] = {k: v for k, v in (data.get(section) or {}).items()
+                        if k.startswith(process_id + "::")}
+    text = json.dumps(out, separators=(",", ":"))
+    if len(text) > 80000:
+        raise RuntimeError("This process is too large to read at once. Read parts with get_process_part.")
+    return text
+
+
+@mcp.tool()
+def get_process_part(app_id: str, version: str, path: str) -> str:
+    """Read one part of the raw process design by dotted path, e.g. xpdl or
+    activityForms.myProcess::approve. Read only."""
+    value = _current_at(_load_process(app_id, version), path)
+    if value is None:
+        raise RuntimeError(f"Nothing at '{path}'.")
+    text = json.dumps(value, separators=(",", ":"))
+    if len(text) > 80000:
+        raise RuntimeError("That part is too large. Use a longer path.")
+    return text
 
 
 def _post_save(kind: str, app_id: str, version: str, item_id: str, defn: dict) -> dict:
