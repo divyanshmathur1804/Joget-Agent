@@ -561,12 +561,42 @@ def _check_process(new: Any, item_id: str, base: dict) -> list[str]:
     return warnings
 
 
+def _flow(data: dict) -> dict:
+    """The parts of a design that decide how cases move, in a comparable form."""
+    out = {}
+    for proc in _children(data["xpdl"], "WorkflowProcesses", "WorkflowProcess"):
+        out[_attr(proc, "Id")] = {
+            "steps": sorted((str(_attr(a, "Id")), str(_attr(a, "Name"))) for a in _children(proc, "Activities", "Activity")),
+            "routes": sorted(
+                (str(_attr(t, "Id")), str(_attr(t, "From")), str(_attr(t, "To")),
+                 str((t.get("Condition") or {}).get("#text", "")))
+                for t in _children(proc, "Transitions", "Transition")),
+        }
+    return out
+
+
+def _check_flow(new: Any, item_id: str, base: dict) -> list[str]:
+    for section in MAPPING_SECTIONS:
+        if _canon(new.get(section)) != _canon(base.get(section)):
+            raise RuntimeError("Change mappings and the process flow separately.")
+    if _canon(new.get("xpdl")) == _canon(base.get("xpdl")):
+        raise RuntimeError("Nothing would change.")
+    for process_id, proc in _flow(new).items():
+        steps = {s[0] for s in proc["steps"]}
+        if any(r[1] not in steps or r[2] not in steps for r in proc["routes"]):
+            raise RuntimeError(f"A route in '{process_id}' would point to a missing step.")
+    return [
+        "this REDEPLOYS the workflow of this app version as a new process version.",
+        "cases already running may be moved to the new version. Check this with the process owner.",
+    ]
+
+
 _CHECKS = {"form": _check_form, "datalist": _check_datalist, "userview": _check_userview,
-           "process": _check_process}
+           "process": _check_process, "flow": _check_flow}
 
 
 def _load(kind: str, app_id: str, version: str, item_id: str) -> dict:
-    if kind == "process":
+    if kind in ("process", "flow"):
         return _load_process(app_id, version)
     return _load_definition(f"{kind}_page", app_id, version, item_id)
 
@@ -1038,11 +1068,9 @@ def preview_replace_process_mapping(app_id: str, version: str, section: str, key
     return _register_mapping(app_id, version, base, section, key, mapping, f"set {section} {key}")
 
 
-def _post_process_save(app_id: str, version: str, base: dict, new: dict) -> None:
-    """Send the design with a change list naming mappings only. Joget deploys the workflow
-    only when the list has "xpdl", which this never does."""
-    delta = _mapping_delta(base, new)
-    assert set(delta) <= set(MAPPING_SECTIONS)
+def _post_process_save(app_id: str, version: str, delta: dict, new: dict) -> None:
+    """Send the design with a list of the changed sections. Joget redeploys the workflow
+    only when the list has "xpdl", which only flow changes send."""
     parts = urlsplit(BASE_URL)
     url = f"{BASE_URL}/{_fmt('process_save', app_id=app_id, version=version)}"
     headers = {
@@ -1064,6 +1092,131 @@ def _post_process_save(app_id: str, version: str, base: dict, new: dict) -> None
         raise RuntimeError(f"Save returned a non-JSON reply: {r.text[:300]}")
     if body.get("success") is not True:
         raise RuntimeError(f"Joget did not report success: {str(body.get('error') or body)[:500]}")
+
+
+# ---- process flow changes ----------------------------------------------------
+# Deliberately narrow: none of these adds or removes a branch, so the split and join
+# settings of other steps stay valid.
+
+
+def _flow_copy(app_id: str, version: str, process_id: str):
+    base = _load_process(app_id, version)
+    new = copy.deepcopy(base)
+    proc = next((p for p in _children(new["xpdl"], "WorkflowProcesses", "WorkflowProcess")
+                 if _attr(p, "Id") == process_id), None)
+    if proc is None:
+        raise RuntimeError(f"No process '{process_id}'.")
+    for group, item in (("Activities", "Activity"), ("Transitions", "Transition")):
+        proc[group] = {**(proc.get(group) or {}), item: _as_list((proc.get(group) or {}).get(item))}
+    return base, new, proc["Activities"]["Activity"], proc["Transitions"]["Transition"]
+
+
+def _one(items: list, item_id: str, what: str) -> dict:
+    found = next((i for i in items if _attr(i, "Id") == item_id), None)
+    if found is None:
+        raise RuntimeError(f"No {what} '{item_id}'. Use get_process_design.")
+    return found
+
+
+def _extended(node: dict) -> list:
+    return _as_list((node.get("ExtendedAttributes") or {}).get("ExtendedAttribute"))
+
+
+def _drop_extended(node: dict, *names: str) -> None:
+    if node.get("ExtendedAttributes"):
+        node["ExtendedAttributes"]["ExtendedAttribute"] = [e for e in _extended(node) if _attr(e, "Name") not in names]
+
+
+@mcp.tool()
+def preview_set_route_condition(app_id: str, version: str, process_id: str, route_id: str, condition: str) -> str:
+    """Preview changing the condition of a route that already has one, e.g. status == 'ok'.
+    Follow the style of the existing condition. Writes nothing."""
+    base, new, _, routes = _flow_copy(app_id, version, process_id)
+    route = _one(routes, route_id, "route")
+    current = route.get("Condition")
+    if not isinstance(current, dict) or current.get("-Type") != "CONDITION":
+        raise RuntimeError("That route has no condition. Adding branches must be done in Joget's builder.")
+    if not condition.strip():
+        raise RuntimeError("The condition cannot be empty.")
+    old = current.get("#text", "")
+    current["#text"] = condition
+    note = f"{process_id} route {route_id} condition: {old!r} -> {condition!r}"
+    if any(_attr(e, "Name") == "PBUILDER_TRANSITION_CONDITIONS" for e in _extended(route)):
+        _drop_extended(route, "PBUILDER_TRANSITION_CONDITIONS")
+        note += " (the builder's point-and-click version of this condition is removed)"
+    return _register_change(app_id, version, "design", base, new, note, kind="flow")
+
+
+@mcp.tool()
+def preview_rename_step(app_id: str, version: str, process_id: str, activity_id: str, name: str) -> str:
+    """Preview renaming a process step. Its id does not change. Writes nothing."""
+    base, new, steps, _ = _flow_copy(app_id, version, process_id)
+    step = _one(steps, activity_id, "step")
+    old, step["-Name"] = step.get("-Name"), name
+    return _register_change(app_id, version, "design", base, new,
+                            f"{process_id} step {activity_id}: {old!r} -> {name!r}", kind="flow")
+
+
+def _offset(step: dict):
+    for e in _extended(step):
+        if _attr(e, "Name") == "JaWE_GRAPH_OFFSET":
+            x, y = str(e.get("-Value", "")).split(",")
+            return float(x), float(y)
+    return None
+
+
+@mcp.tool()
+def preview_insert_step(app_id: str, version: str, process_id: str, route_id: str, new_id: str, name: str) -> str:
+    """Preview inserting a new human step in the middle of a route, performed by the same
+    participant as the step before it. Set its form afterwards with the mapping tools.
+    Writes nothing."""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", new_id):
+        raise RuntimeError("new_id must start with a letter and use only letters, numbers and _.")
+    base, new, steps, routes = _flow_copy(app_id, version, process_id)
+    if any(str(_attr(a, "Id")).lower() == new_id.lower() for a in steps):
+        raise RuntimeError(f"Step '{new_id}' already exists.")
+    route = _one(routes, route_id, "route")
+    source, target = _one(steps, _attr(route, "From"), "step"), _one(steps, _attr(route, "To"), "step")
+    # Use a neighbouring human step for the participant lane.
+    model = next((s for s in (source, target) if s.get("Performer") and "No" in (s.get("Implementation") or {})), None)
+    if model is None:
+        raise RuntimeError("Neither end of that route is a human step, so there is no participant to use.")
+    attrs = copy.deepcopy([e for e in _extended(model) if _attr(e, "Name") in ("JaWE_GRAPH_PARTICIPANT_ID", "JaWE_GRAPH_OFFSET")])
+    a, b = _offset(source), _offset(target)
+    for e in attrs:
+        if _attr(e, "Name") == "JaWE_GRAPH_OFFSET" and a and b:
+            e["-Value"] = f"{round((a[0] + b[0]) / 2)},{round((a[1] + b[1]) / 2)}"
+    steps.append({"-Id": new_id, "-Name": name, "Implementation": copy.deepcopy(model["Implementation"]),
+                  "Performer": model["Performer"], "ExtendedAttributes": {"ExtendedAttribute": attrs}})
+    used = {_attr(t, "Id") for t in routes}
+    next_id = next(f"transition{n}" for n in range(1, len(used) + 2) if f"transition{n}" not in used)
+    style = copy.deepcopy([e for e in _extended(route) if _attr(e, "Name") == "JaWE_GRAPH_TRANSITION_STYLE"])
+    routes.append({"-Id": next_id, "-From": new_id, "-To": route["-To"],
+                   "ExtendedAttributes": {"ExtendedAttribute": style}})
+    old_target, route["-To"] = route["-To"], new_id  # condition and split settings stay on this route
+    _drop_extended(route, "JaWE_GRAPH_BREAK_POINTS")
+    return _register_change(app_id, version, "design", base, new,
+                            f"{process_id}: insert step {new_id} between {route['-From']} and {old_target}", kind="flow")
+
+
+@mcp.tool()
+def preview_remove_step(app_id: str, version: str, process_id: str, activity_id: str) -> str:
+    """Preview removing a simple human step: exactly one route in and one unconditional
+    route out. The route in is joined to the next step. Writes nothing."""
+    base, new, steps, routes = _flow_copy(app_id, version, process_id)
+    step = _one(steps, activity_id, "step")
+    into = [t for t in routes if _attr(t, "To") == activity_id]
+    out = [t for t in routes if _attr(t, "From") == activity_id]
+    if (len(into) != 1 or len(out) != 1 or out[0].get("Condition") or "No" not in (step.get("Implementation") or {})
+            or step.get("TransitionRestrictions")):
+        raise RuntimeError("Only a human step with one route in, one unconditional route out and no "
+                           "split or join can be removed here. Use Joget's process builder.")
+    into[0]["-To"] = out[0]["-To"]
+    _drop_extended(into[0], "JaWE_GRAPH_BREAK_POINTS")
+    routes.remove(out[0])
+    steps.remove(step)
+    return _register_change(app_id, version, "design", base, new,
+                            f"{process_id}: REMOVE step {activity_id}; cases waiting at it may get stuck", kind="flow")
 
 
 def _post_save(kind: str, app_id: str, version: str, item_id: str, defn: dict) -> dict:
@@ -1129,11 +1282,14 @@ def apply_change(change_id: str) -> str:
     backup.write_text(json.dumps(current, indent=2), encoding="utf-8")
 
     if kind == "process":
-        _post_process_save(app_id, version, ch["base"], ch["new"])
+        _post_process_save(app_id, version, _mapping_delta(ch["base"], ch["new"]), ch["new"])
+    elif kind == "flow":
+        _post_process_save(app_id, version, {"xpdl": {}}, ch["new"])
     else:
         _post_save(kind, app_id, version, item_id, ch["new"])
     after = _load(kind, app_id, version, item_id)
-    verified = _canon(after) == _canon(ch["new"])
+    # A redeploy rewrites package details, so for the flow compare steps and routes only.
+    verified = _flow(after) == _flow(ch["new"]) if kind == "flow" else _canon(after) == _canon(ch["new"])
     _audit(
         {
             "action": f"save_{kind}",
@@ -1168,7 +1324,7 @@ def list_backups(app_id: str = "", item_id: str = "") -> str:
     for f in files:
         if app_id and f.parent.name != app_id:
             continue
-        prefixes = tuple(f"{p}{item_id}__" for p in ("", "datalist.", "userview.", "process."))
+        prefixes = tuple(f"{p}{item_id}__" for p in ("", "datalist.", "userview.", "process.", "flow."))
         if item_id and not f.name.startswith(prefixes):
             continue
         out.append(str(f.relative_to(BACKUP_DIR)))
@@ -1188,7 +1344,7 @@ def preview_restore_backup(backup_file: str) -> str:
         raise RuntimeError("Unrecognised backup file name.")
     stem = m["stem"]
     kind, item_id = "form", stem
-    for prefix in ("datalist", "userview", "process"):
+    for prefix in ("datalist", "userview", "process", "flow"):
         if stem.startswith(prefix + "."):
             kind, item_id = prefix, stem[len(prefix) + 1:]
     app_id, version = path.parent.name, m["version"]
@@ -1197,6 +1353,9 @@ def preview_restore_backup(backup_file: str) -> str:
     if kind == "process":  # put back the mappings only; the flow stays as it is now
         saved, new = new, copy.deepcopy(base)
         new.update({s: saved.get(s) or {} for s in MAPPING_SECTIONS if s in saved or s in base})
+    elif kind == "flow":  # put back the flow only
+        saved, new = new, copy.deepcopy(base)
+        new["xpdl"] = saved["xpdl"]
     return _register_change(app_id, version, item_id, base, new, f"restore from {backup_file}", kind=kind)
 
 

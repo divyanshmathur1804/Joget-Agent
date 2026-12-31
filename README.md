@@ -11,6 +11,7 @@ Lets an AI assistant read a Joget DX app and make guarded changes to forms, data
 | Datalists | `find_datalists`, `list_datalists`, `get_datalist_definition` |
 | Userviews | `list_userviews`, `get_userview_definition`, `list_userview_menus`, `get_userview_menu` |
 | Processes (mappings) | `get_process_design`, `get_process_part`, `preview_set_process_mapping`, `preview_replace_process_mapping` |
+| Process flow | `preview_set_route_condition`, `preview_rename_step`, `preview_insert_step`, `preview_remove_step` |
 | Cases and tasks | `list_running_cases`, `list_my_tasks`, `get_task`, `get_case_variables`, `preview_start_case`, `preview_complete_task`, `run_case_action` |
 | Explore | `get_definition_part`, `joget_get` |
 | Preview a change | `preview_set_form_property`, `preview_add_form_element`, `preview_replace_form_element`, `preview_replace_form`, `preview_set_datalist_property`, `preview_replace_datalist`, `preview_set_menu_property`, `preview_set_userview_property`, `preview_replace_menu`, `preview_add_menu` |
@@ -22,7 +23,7 @@ Lets an AI assistant read a Joget DX app and make guarded changes to forms, data
 2. After you approve, `apply_change` checks the item is unchanged, writes a backup, saves and reads it back.
 3. To undo, use `list_backups`, then `preview_restore_backup`, then `apply_change`.
 
-Tested against Joget DX 9 forms. Datalists are less tested. Userview and process mapping saves have not yet been tried against a live server. The process flow cannot be changed.
+Tested against Joget DX 9 forms. Datalists are less tested. Userview and process mapping saves have not yet been tried against a live server. Flow changes redeploy the workflow; they cannot add or remove branches and have not been tried live.
 
 ## Several projects
 
