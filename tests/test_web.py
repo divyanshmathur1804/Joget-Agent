@@ -113,6 +113,15 @@ class Web(unittest.TestCase):
         self.assertIsNone(store.user_for(token))
         self.assertEqual(client.get("/api/projects", headers=GOOD).status_code, 403)
 
+    def test_only_the_owner_can_turn_saving_on(self):
+        alice, bob = self.user("a@x.test"), self.user("b@x.test")
+        url = f"/api/projects/{self.add(alice)}"
+        saving = lambda: alice.get("/api/projects", headers=GOOD).json()[0]["allow_write"]
+        bob.patch(url, json={"allow_write": True}, headers=GOOD)
+        self.assertFalse(saving())
+        alice.patch(url, json={"allow_write": True}, headers=GOOD)
+        self.assertTrue(saving())
+
     def test_wrong_password_and_duplicate_email(self):
         client = self.user()
         for path, password in (("/api/login", "wrong-password"), ("/api/signup", "long-enough")):

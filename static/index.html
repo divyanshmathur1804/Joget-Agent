@@ -26,6 +26,8 @@
   h2 { font-size: 16px; margin: 24px 0 0; }
   .project { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
   .project span { flex: 1; overflow-wrap: anywhere; }
+  #ticket { width: 110px; }
+  .card textarea { min-height: 160px; }
   [hidden] { display: none !important; }
 </style>
 <h1>Joget Agent</h1>
@@ -50,6 +52,14 @@
     <label><input type="checkbox" id="write"> Allow saving changes (each one still needs your approval)</label>
     <p><button class="main" id="go">Test and save</button></p>
   </form>
+  <h2>Jira</h2>
+  <div id="jira-on" class="project" hidden><span id="jira-who"></span><button id="jira-off">Disconnect</button></div>
+  <form id="jira-form" hidden>
+    <label for="jira-url">Jira address</label><input id="jira-url" placeholder="https://yourteam.atlassian.net" required>
+    <label for="jira-email">Atlassian email</label><input id="jira-email" type="email" required autocomplete="off">
+    <label for="jira-token">API token (without scopes)</label><input id="jira-token" type="password" required autocomplete="off">
+    <p><button class="main">Connect Jira</button></p>
+  </form>
   <p><button id="logout">Log out</button></p>
 </div>
 
@@ -57,6 +67,7 @@
 
 <div id="bar" hidden>
   <form id="ask">
+    <input id="ticket" placeholder="Ticket" aria-label="Jira ticket key (optional)" hidden>
     <textarea id="task" rows="2" placeholder="Describe the change. Enter to send, Shift+Enter for a new line."></textarea>
     <button class="main" id="send">Send</button>
   </form>
@@ -83,10 +94,19 @@ async function home() {
   $("auth").hidden = true;
   $("home").hidden = false;
   $("status").textContent = projects.length ? "Choose a project." : "Add your first project.";
+  const jiraAccount = await api("/api/jira").catch(() => null);
+  $("jira-on").hidden = $("ticket").hidden = !jiraAccount;
+  $("jira-form").hidden = !!jiraAccount;
+  if (jiraAccount) $("jira-who").textContent = `Connected: ${jiraAccount.url} (${jiraAccount.email})`;
   $("list").replaceChildren();
   for (const p of projects) {
     const row = add("project", "", $("list"));
     add("", `${p.name}: ${p.url} (${p.username})`, row, "span");
+    add("", p.allow_write ? "Saving: on" : "Saving: off", row, "button").onclick = async () => {
+      if (!p.allow_write && !confirm(`Allow saving changes to ${p.name}? Each one still needs your approval.`)) return;
+      try { await api(`/api/projects/${p.id}`, "PATCH", { allow_write: !p.allow_write }); } catch (e) { say(e.message); }
+      home();
+    };
     add("main", "Open", row, "button").onclick = () => openProject(p.id);
     add("", "Remove", row, "button").onclick = async () => {
       if (!confirm(`Remove ${p.name}?`)) return;
@@ -128,6 +148,19 @@ $("add").onsubmit = async e => {
   } catch (error) { say(error.message); }
   $("go").disabled = false;
 };
+$("jira-form").onsubmit = async e => {
+  e.preventDefault();
+  say("");
+  try {
+    await api("/api/jira", "POST", { url: $("jira-url").value, email: $("jira-email").value, token: $("jira-token").value });
+    $("jira-form").reset();
+    await home();
+  } catch (error) { say(error.message); }
+};
+$("jira-off").onclick = async () => {
+  try { await api("/api/jira", "DELETE", {}); } catch (error) { say(error.message); }
+  home();
+};
 $("logout").onclick = async () => {
   await api("/api/logout", "POST", {});
   location.reload();
@@ -163,6 +196,26 @@ function approval(data) {
   });
 }
 
+// Nothing reaches Jira until this button is clicked, and the text can be edited first.
+function draft(data) {
+  const card = add("card", "");
+  add("", `Comment for ${data.key} (check it before posting)`, card, "strong");
+  if (!data.saved) add("error", "No change was saved, so this ticket is not fixed yet.", card);
+  const text = add("", data.comment, card, "textarea");
+  const label = add("", "", card, "label");
+  const review = document.createElement("input");
+  review.type = "checkbox";
+  label.append(review, " Also move the ticket to In Review");
+  const button = add("main", "Post to Jira", card, "button");
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const result = await api("/api/jira/comment", "POST", { key: data.key, comment: text.value, review: review.checked });
+      add("step", result.warning || "Posted.", card);
+    } catch (error) { add("error", error.message, card); button.disabled = false; }
+  };
+}
+
 function onMessage(event) {
   const data = JSON.parse(event.data);
   if (data.type === "connected") {
@@ -173,6 +226,9 @@ function onMessage(event) {
   } else if (data.type === "text") add("msg", data.text);
   else if (data.type === "step") add("step", "… " + data.text);
   else if (data.type === "approve") approval(data);
+  else if (data.type === "draft") draft(data);
+  else if (data.type === "ticket")
+    add("msg step", `${data.key}: ${data.summary}\n${data.text}${data.cut_off ? "\n(ticket text was cut off)" : ""}`);
   else if (data.type === "error") add("msg error", data.text);
   else if (data.type === "done") {
     if (data.error) add("msg error", "The task did not finish.");
@@ -185,10 +241,11 @@ function onMessage(event) {
 $("ask").onsubmit = e => {
   e.preventDefault();
   const text = $("task").value.trim();
-  if (!text || $("send").disabled) return;
-  add("msg you", text);
-  send({ type: "task", text });
-  $("task").value = "";
+  const ticket = $("ticket").value.trim().toUpperCase();
+  if ((!text && !ticket) || $("send").disabled) return;
+  add("msg you", [ticket, text].filter(Boolean).join(": "));
+  send({ type: "task", text, ticket });
+  $("task").value = $("ticket").value = "";
   $("send").disabled = true;
   scroll();
 };

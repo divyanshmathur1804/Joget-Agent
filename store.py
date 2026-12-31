@@ -37,6 +37,7 @@ def _run(sql: str, args: tuple = ()):
             CREATE TABLE IF NOT EXISTS projects(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, url TEXT,
                 username TEXT, password BLOB, allow_write INTEGER);
+            CREATE TABLE IF NOT EXISTS jira(user_id INTEGER PRIMARY KEY, url TEXT, email TEXT, token BLOB);
         """)
         cursor = db.execute(sql, args)
         return cursor.fetchall(), cursor.lastrowid
@@ -128,3 +129,25 @@ def get_project(user_id: int, project_id) -> dict:
 
 def delete_project(user_id: int, project_id: int) -> None:
     _run("DELETE FROM projects WHERE id=? AND user_id=?", (project_id, user_id))
+
+
+def set_jira(user_id: int, url: str, email: str, token: str) -> None:
+    _run("INSERT OR REPLACE INTO jira VALUES (?,?,?,?)",
+         (user_id, url, email, _cipher().encrypt(token.encode())))
+
+
+def get_jira(user_id: int) -> dict | None:
+    """Includes the token: never send this to the browser."""
+    rows, _ = _run("SELECT url, email, token FROM jira WHERE user_id=?", (user_id,))
+    if not rows:
+        return None
+    url, email, token = rows[0]
+    return {"url": url, "email": email, "token": _cipher().decrypt(token).decode()}
+
+
+def delete_jira(user_id: int) -> None:
+    _run("DELETE FROM jira WHERE user_id=?", (user_id,))
+
+
+def set_allow_write(user_id: int, project_id: int, allow: bool) -> None:
+    _run("UPDATE projects SET allow_write=? WHERE id=? AND user_id=?", (int(allow), project_id, user_id))

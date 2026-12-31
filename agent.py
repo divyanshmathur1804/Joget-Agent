@@ -81,10 +81,22 @@ class Approvals:
 
     def __init__(self, ask=input, show=print):
         self.previews: dict[str, str] = {}
+        self.saves: list[dict] = []  # what apply_change really reported
         self.ask = ask
         self.show = show
 
     async def record_preview(self, data, tool_use_id=None, context=None):
+        if data["tool_name"] == PREFIX + "apply_change":
+            for text in texts(data["tool_response"]):
+                try:
+                    result = json.loads(text)
+                    if isinstance(result, dict) and "result" in result:
+                        result = json.loads(result["result"])
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(result, dict) and result.get("saved") is True:
+                    self.saves.append(result)
+                    break
         if data["tool_name"].startswith(PREFIX + "preview_"):
             for text in texts(data["tool_response"]):
                 # Some versions wrap the text as JSON: {"result": "change_id: ..."}
@@ -128,6 +140,12 @@ def load_settings(
     return values
 
 
+READ_ONLY_PROMPT = """
+Saving is turned off for this project. Prepare the preview, but do not call apply_change.
+Show what would change and say: turn on saving for this project on the project page
+(command line: JOGET_ALLOW_WRITE=true in .env), then send the task again."""
+
+
 def build_options(settings: dict[str, str], approvals: Approvals) -> ClaudeAgentOptions:
     joget_env = {k: v for k, v in settings.items() if k.startswith("JOGET_") and k != "JOGET_PASSWORD"}
     # The MCP server config is passed on a command line, which other processes can list.
@@ -135,7 +153,8 @@ def build_options(settings: dict[str, str], approvals: Approvals) -> ClaudeAgent
     secrets = {k: settings[k] for k in ("ANTHROPIC_API_KEY", "JOGET_PASSWORD") if k in settings}
     return ClaudeAgentOptions(
         model=settings.get("AGENT_MODEL", DEFAULT_MODEL),
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=SYSTEM_PROMPT
+        + ("" if settings.get("JOGET_ALLOW_WRITE", "").lower() == "true" else READ_ONLY_PROMPT),
         env=secrets,
         mcp_servers={"joget": {"type": "stdio", "command": sys.executable,
                                "args": [str(HERE / "server.py")], "env": joget_env}},

@@ -51,6 +51,8 @@ python web.py
 
 Open http://127.0.0.1:8000, create an account, add a Joget project, then describe a change. Each save needs a click.
 
+**Jira:** connect your Jira Cloud site with your email and an API token *without scopes*. Then type a ticket key (and an optional note) beside the task box. The agent works on the ticket, and you edit and post the comment yourself. This is for your own team only: Atlassian does not allow public apps to collect API tokens.
+
 Accounts and projects are stored in `~/.joget-agent/`. Account passwords are hashed and Joget passwords are encrypted with the key in `secret.key` there. That protects a copied database, not someone who can read the whole folder. Keep it on your own computer: it has no HTTPS or sign-up limits yet.
 
 ## Connect to Claude desktop
