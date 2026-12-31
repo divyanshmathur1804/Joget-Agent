@@ -6,6 +6,8 @@ Config comes from environment variables only, never from chat:
   JOGET_PASSWORD
   JOGET_VERIFY_TLS   "true" (default) or "false" for self-signed dev servers
   JOGET_ALLOW_WRITE  "true" to enable apply_change (default: off, read-only)
+  JOGET_ALLOW_RUN    "true" to let run_case_action start cases and complete tasks
+                     (default: off). Separate from writes because it cannot be undone.
   JOGET_BACKUP_DIR   where backups and the audit log go (default ~/.joget-mcp/backups)
   JOGET_PROJECT_ID   optional name for this connection. Each project gets its own
                      backups and audit log. Run one server process per project.
@@ -45,6 +47,7 @@ PROJECT_ID = os.environ.get("JOGET_PROJECT_ID", "").strip()
 if PROJECT_ID and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", PROJECT_ID):
     raise SystemExit("JOGET_PROJECT_ID may only use letters, numbers, _ and - (max 64).")
 _BACKUP_ROOT = Path(os.environ.get("JOGET_BACKUP_DIR", str(Path.home() / ".joget-mcp" / "backups")))
+ALLOW_RUN = os.environ.get("JOGET_ALLOW_RUN", "false").lower() == "true"
 BACKUP_DIR = _BACKUP_ROOT / "_projects" / PROJECT_ID if PROJECT_ID else _BACKUP_ROOT
 PENDING_TTL_SECONDS = 30 * 60
 
@@ -241,6 +244,7 @@ def joget_server_info() -> str:
             "password_set": bool(PASSWORD),
             "verify_tls": VERIFY_TLS,
             "mode": "read-write (forms, datalists, userviews)" if ALLOW_WRITE else "read-only",
+            "case_actions": "on" if ALLOW_RUN else "off",
             "backup_dir": str(BACKUP_DIR),
             "pending_changes": len(_pending),
         },
@@ -1181,6 +1185,173 @@ def preview_restore_backup(backup_file: str) -> str:
         saved, new = new, copy.deepcopy(base)
         new.update({s: saved.get(s) or {} for s in MAPPING_SECTIONS if s in saved or s in base})
     return _register_change(app_id, version, item_id, base, new, f"restore from {backup_file}", kind=kind)
+
+
+# ---- running cases and tasks -------------------------------------------------
+# Flow: preview_start_case / preview_complete_task -> user approves -> run_case_action.
+# There is no undo.
+
+_actions: dict[str, dict] = {}
+
+
+def _rows(path: str, query: dict) -> str:
+    body = _request(path, query).json()
+    data = body.get("data") or []
+    if isinstance(data, dict):
+        data = [data]
+    return json.dumps({"total": body.get("total", len(data)), "data": data}, separators=(",", ":"))
+
+
+@mcp.tool()
+def list_running_cases(app_id: str, process_id: str = "", start: int = 0) -> str:
+    """List running cases of an app, 50 at a time, newest first."""
+    _check_name(app_id)
+    query = {"packageId": app_id, "start": start, "rows": 50, "sort": "startedTime", "desc": "true"}
+    if process_id:
+        query["processId"] = process_id
+    return _rows("web/json/monitoring/running/process/list", query)
+
+
+@mcp.tool()
+def list_my_tasks(app_id: str = "", start: int = 0) -> str:
+    """List tasks assigned to the connected Joget user, 50 at a time."""
+    query = {"start": start, "rows": 50}
+    if app_id:
+        query["packageId"] = app_id
+    return _rows("web/json/workflow/assignment/list", query)
+
+
+def _task(activity_id: str) -> dict:
+    """The task, only if it is assigned to the connected user. Joget's complete call does
+    not check this itself."""
+    _check_name(activity_id)
+    try:
+        task = _request(f"web/json/workflow/assignment/view/{activity_id}").json()
+    except ValueError:
+        task = None
+    if not isinstance(task, dict) or not task.get("processId"):
+        raise RuntimeError("No open task with that id.")
+    mine = json.loads(_rows("web/json/workflow/assignment/list",
+                            {"processId": task["processId"], "rows": 200}))["data"]
+    if not any(row.get("activityId") == activity_id for row in mine):
+        raise RuntimeError("That task is not assigned to the connected user.")
+    return task
+
+
+@mcp.tool()
+def get_task(activity_id: str) -> str:
+    """Details and workflow variables of one task assigned to the connected user."""
+    return json.dumps(_task(activity_id), separators=(",", ":"))
+
+
+@mcp.tool()
+def get_case_variables(process_instance_id: str) -> str:
+    """Workflow variables of a running case."""
+    _check_name(process_instance_id)
+    return _get(f"web/json/workflow/variable/list/{process_instance_id}")
+
+
+def _variables(variables_json: str) -> dict[str, str]:
+    values = json.loads(variables_json) if variables_json.strip() else {}
+    if not isinstance(values, dict) or not all(
+        re.fullmatch(r"\w+", k) and isinstance(v, str) for k, v in values.items()
+    ):
+        raise RuntimeError('variables_json must look like {"status": "approved"} with text values.')
+    return values
+
+
+def _register_action(action: dict, lines: list[str]) -> str:
+    action_id = uuid.uuid4().hex[:8]
+    _actions[action_id] = {"created": time.time(), **action}
+    values = [f"  {k} = {v!r}" for k, v in action["variables"].items()] or ["  (none)"]
+    return "\n".join([
+        f"action_id: {action_id}", *lines, "variables:", *values,
+        "WARNING: this acts on the live system and CANNOT be undone. It may send emails or call other systems.",
+        "Nothing has happened yet. Call run_case_action with this id after the user agrees.",
+    ])
+
+
+@mcp.tool()
+def preview_start_case(app_id: str, process_id: str, record_id: str = "", variables_json: str = "") -> str:
+    """Preview starting a new case of a process (latest published version). The start form
+    is not filled in; record_id links an existing form record. Does nothing yet."""
+    for value in filter(None, (app_id, process_id, record_id)):
+        _check_name(value)
+    action = {"type": "start", "app_id": app_id, "process_id": process_id, "record_id": record_id,
+              "variables": _variables(variables_json)}
+    return _register_action(action, [
+        f"START a new case: {app_id} / {process_id}", f"record: {record_id or '(a new one)'}"])
+
+
+@mcp.tool()
+def preview_complete_task(activity_id: str, variables_json: str = "") -> str:
+    """Preview completing one of the connected user's tasks, optionally setting workflow
+    variables (such as an approval status). Form data is not edited. Does nothing yet."""
+    task = _task(activity_id)
+    action = {"type": "complete", "activity_id": activity_id, "variables": _variables(variables_json)}
+    return _register_action(action, [
+        f"COMPLETE the task '{task.get('activityName')}' of {task.get('processName')}",
+        f"case: {task.get('processId')}   assigned to: {task.get('assigneeName')}"])
+
+
+def _post(path: str, params: dict) -> dict:
+    parts = urlsplit(BASE_URL)
+    headers = {"Origin": f"{parts.scheme}://{parts.netloc}", "Referer": f"{BASE_URL}/web/userview",
+               "X-Requested-With": "XMLHttpRequest"}
+    with httpx.Client(auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=120, follow_redirects=False) as client:
+        r = client.post(f"{BASE_URL}/{path}", params=params, headers=headers)
+    if r.status_code >= 300:
+        raise RuntimeError(f"Joget returned HTTP {r.status_code}: {r.text[:500]}")
+    try:
+        return r.json()
+    except ValueError:
+        raise RuntimeError(f"Joget returned a non-JSON reply: {r.text[:300]}")
+
+
+@mcp.tool()
+def run_case_action(action_id: str) -> str:
+    """Start the case or complete the task previewed under this id. Only call this after the
+    user has seen the preview and agreed. It cannot be undone."""
+    if not ALLOW_RUN:
+        raise RuntimeError("Case actions are turned off (JOGET_ALLOW_RUN).")
+    action = _actions.pop(action_id, None)  # popped first, so it can never run twice
+    if not action or time.time() - action["created"] > PENDING_TTL_SECONDS:
+        raise RuntimeError("Unknown or expired action id. Run the preview again.")
+    params = {f"var_{k}": v for k, v in action["variables"].items()}
+    if action["type"] == "start":
+        if action["record_id"]:
+            params["recordId"] = action["record_id"]
+        path = f"web/json/workflow/process/start/{action['app_id']}:latest:{action['process_id']}"
+    else:
+        _task(action["activity_id"])  # still open, still ours
+        verb = "completeWithVariable" if params else "complete"
+        path = f"web/json/workflow/assignment/{verb}/{action['activity_id']}"
+
+    entry = {"action": action["type"], **{k: v for k, v in action.items() if k not in ("type", "created")}}
+    try:
+        reply = _post(path, params)
+    except (RuntimeError, httpx.HTTPError) as exc:
+        _audit({**entry, "result": f"error: {exc}"[:300]})
+        raise RuntimeError(f"{exc}. It may or may not have happened: check in Joget before trying again.")
+    process_id = reply.get("processId")
+    _audit({**entry, "result": reply})
+    if not process_id:
+        raise RuntimeError(
+            "Joget did not report a case id, so nothing seems to have happened "
+            "(for a start: the user may not be allowed to start this process).")
+
+    wrong = []
+    if action["variables"]:
+        try:
+            body = _request(f"web/json/workflow/variable/list/{process_id}").json()
+            rows = body.get("data", body) if isinstance(body, dict) else body
+            stored = {r.get("id"): r.get("val") for r in (rows if isinstance(rows, list) else [rows])}
+            wrong = [k for k, v in action["variables"].items() if stored.get(k) != v]
+        except (RuntimeError, ValueError, AttributeError):
+            wrong = list(action["variables"])
+    return json.dumps({"done": True, "type": action["type"], "processId": process_id,
+                       "nextActivityId": reply.get("nextActivityId") or reply.get("activityId"),
+                       "variables_not_confirmed": wrong}, separators=(",", ":"))
 
 
 if __name__ == "__main__":

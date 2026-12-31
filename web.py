@@ -41,6 +41,7 @@ def project_settings(base: dict, form: dict, user_id: int) -> dict:
         JOGET_USERNAME=username,
         JOGET_PASSWORD=password,
         JOGET_ALLOW_WRITE="true" if form.get("allow_write") is True else "false",
+        JOGET_ALLOW_RUN="true" if form.get("allow_run") is True else "false",
         # Same account, URL and login -> same backups folder.
         JOGET_PROJECT_ID=hashlib.sha256(f"{user_id}\n{url}\n{username}".encode()).hexdigest()[:16],
     )
@@ -90,7 +91,7 @@ def ticket_prompt(ticket: dict, note: str) -> str:
             + (f"\nNote from the user: {note}" if note else ""))
 
 
-def draft_comment(reply: str, saves: list[dict]) -> str:
+def draft_comment(reply: str, saves: list[dict], runs: list[dict] = []) -> str:
     """The agent's summary plus facts taken from the save results, not from the model."""
     if not saves:
         facts = "No change was saved to Joget."
@@ -98,6 +99,8 @@ def draft_comment(reply: str, saves: list[dict]) -> str:
         facts = "\n".join(
             f"Saved to Joget ({'read back and matched' if s.get('verified_by_readback') else 'NOT verified'}). "
             f"Backup: {s.get('backup')}" for s in saves)
+    for run in runs:
+        facts += f"\nRan in Joget: {run.get('type')} on case {run.get('processId')}."
     return f"{reply.strip()}\n\n{facts}\nNot yet tested in the running app."
 
 
@@ -107,7 +110,7 @@ async def run_tasks(settings, approvals, tasks: asyncio.Queue, send) -> None:
         async with ClaudeSDKClient(options=agent.build_options(settings, approvals)) as client:
             while True:
                 prompt, ticket = await tasks.get()
-                saved_before, reply = len(approvals.saves), ""
+                saved_before, ran_before, reply = len(approvals.saves), len(approvals.runs), ""
                 await client.query(prompt)
                 async for message in client.receive_response():
                     if isinstance(message, AssistantMessage):
@@ -121,7 +124,7 @@ async def run_tasks(settings, approvals, tasks: asyncio.Queue, send) -> None:
                         if ticket and not message.is_error:
                             saves = approvals.saves[saved_before:]
                             await send({"type": "draft", "key": ticket, "saved": len(saves),
-                                        "comment": draft_comment(reply, saves)})
+                                        "comment": draft_comment(reply, saves, approvals.runs[ran_before:])})
                         await send({"type": "done", "error": message.is_error,
                                     "cost": message.total_cost_usd})
     except asyncio.CancelledError:
@@ -273,8 +276,11 @@ async def projects(request):
 async def project(request):
     data = await body(request)
     if request.method == "PATCH":
-        store.set_allow_write(current_user(request), request.path_params["project_id"],
-                              data.get("allow_write") is True)
+        user_id, project_id = current_user(request), request.path_params["project_id"]
+        if "allow_write" in data:  # change only the switch that was sent
+            store.set_allow_write(user_id, project_id, data["allow_write"] is True)
+        if "allow_run" in data:
+            store.set_allow_run(user_id, project_id, data["allow_run"] is True)
         return JSONResponse({"ok": True})
     store.delete_project(current_user(request), request.path_params["project_id"])
     return JSONResponse({"ok": True})

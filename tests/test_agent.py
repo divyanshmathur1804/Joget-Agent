@@ -44,7 +44,7 @@ class Approval(unittest.TestCase):
 
     def test_tool_list_matches_the_server(self):
         real = {t.name for t in asyncio.run(server.mcp.list_tools())}
-        self.assertEqual(set(agent.SAFE_TOOLS), real - {"apply_change", "joget_get"})
+        self.assertEqual(set(agent.SAFE_TOOLS), real - {"apply_change", "run_case_action", "joget_get"})
 
 
 if __name__ == "__main__":

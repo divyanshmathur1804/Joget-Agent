@@ -107,6 +107,11 @@ async function home() {
       try { await api(`/api/projects/${p.id}`, "PATCH", { allow_write: !p.allow_write }); } catch (e) { say(e.message); }
       home();
     };
+    add("", p.allow_run ? "Cases: on" : "Cases: off", row, "button").onclick = async () => {
+      if (!p.allow_run && !confirm(`Allow starting cases and completing tasks in ${p.name}? These cannot be undone. Each still needs your approval.`)) return;
+      try { await api(`/api/projects/${p.id}`, "PATCH", { allow_run: !p.allow_run }); } catch (e) { say(e.message); }
+      home();
+    };
     add("main", "Open", row, "button").onclick = () => openProject(p.id);
     add("", "Remove", row, "button").onclick = async () => {
       if (!confirm(`Remove ${p.name}?`)) return;
@@ -179,12 +184,13 @@ const scroll = () => window.scrollTo(0, document.body.scrollHeight);
 
 function approval(data) {
   const card = add("card", "");
-  add("", "Save this change to Joget?", card, "strong");
+  const isAction = data.diff.startsWith("action_id:");
+  add("", isAction ? "Run this in Joget? It cannot be undone." : "Save this change to Joget?", card, "strong");
   if (data.cut_off) add("error", "The diff is cut off: you are not seeing the whole change.", card);
   const pre = add("", "", card, "pre");
   for (const line of data.diff.split("\n"))
     add(line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "", line + "\n", pre, "span");
-  const buttons = [["Save", true, "main"], ["Don't save", false, ""]].map(([label, ok, cls]) => {
+  const buttons = [[isAction ? "Run" : "Save", true, "main"], [isAction ? "Don't run" : "Don't save", false, ""]].map(([label, ok, cls]) => {
     const b = add(cls, label, card, "button");
     b.onclick = () => {
       send({ type: "answer", id: data.id, ok });

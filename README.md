@@ -11,6 +11,7 @@ Lets an AI assistant read a Joget DX app and make guarded changes to forms, data
 | Datalists | `find_datalists`, `list_datalists`, `get_datalist_definition` |
 | Userviews | `list_userviews`, `get_userview_definition`, `list_userview_menus`, `get_userview_menu` |
 | Processes (mappings) | `get_process_design`, `get_process_part`, `preview_set_process_mapping`, `preview_replace_process_mapping` |
+| Cases and tasks | `list_running_cases`, `list_my_tasks`, `get_task`, `get_case_variables`, `preview_start_case`, `preview_complete_task`, `run_case_action` |
 | Explore | `get_definition_part`, `joget_get` |
 | Preview a change | `preview_set_form_property`, `preview_add_form_element`, `preview_replace_form_element`, `preview_replace_form`, `preview_set_datalist_property`, `preview_replace_datalist`, `preview_set_menu_property`, `preview_set_userview_property`, `preview_replace_menu`, `preview_add_menu` |
 | Save and undo | `apply_change`, `list_backups`, `preview_restore_backup` |
@@ -26,6 +27,10 @@ Tested against Joget DX 9 forms. Datalists are less tested. Userview and process
 ## Several projects
 
 Run one server process per project, each with its own URL, login and `JOGET_PROJECT_ID`. Backups and the audit log are then kept apart under `_projects/<id>/`.
+
+## Cases and tasks
+
+`run_case_action` starts a case or completes one of the connected user's tasks. It needs `JOGET_ALLOW_RUN=true` (the **Cases** switch on the web page) and your approval each time. It cannot be undone. Not yet tried against a live server.
 
 ## Setup
 

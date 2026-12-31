@@ -39,6 +39,8 @@ def _run(sql: str, args: tuple = ()):
                 username TEXT, password BLOB, allow_write INTEGER);
             CREATE TABLE IF NOT EXISTS jira(user_id INTEGER PRIMARY KEY, url TEXT, email TEXT, token BLOB);
         """)
+        if "allow_run" not in [row[1] for row in db.execute("PRAGMA table_info(projects)")]:
+            db.execute("ALTER TABLE projects ADD COLUMN allow_run INTEGER DEFAULT 0")
         cursor = db.execute(sql, args)
         return cursor.fetchall(), cursor.lastrowid
 
@@ -112,19 +114,21 @@ def add_project(user_id: int, name, url: str, username: str, password: str, allo
 
 def list_projects(user_id: int) -> list[dict]:
     """Never includes passwords: this goes to the browser."""
-    rows, _ = _run("SELECT id, name, url, username, allow_write FROM projects WHERE user_id=? ORDER BY id", (user_id,))
-    return [{"id": i, "name": n, "url": u, "username": un, "allow_write": bool(w)} for i, n, u, un, w in rows]
+    rows, _ = _run("SELECT id, name, url, username, allow_write, allow_run FROM projects"
+                   " WHERE user_id=? ORDER BY id", (user_id,))
+    return [{"id": i, "name": n, "url": u, "username": un, "allow_write": bool(w), "allow_run": bool(r)}
+            for i, n, u, un, w, r in rows]
 
 
 def get_project(user_id: int, project_id) -> dict:
     """One project with its password, only for its owner."""
-    rows, _ = _run("SELECT url, username, password, allow_write FROM projects WHERE id=? AND user_id=?",
+    rows, _ = _run("SELECT url, username, password, allow_write, allow_run FROM projects WHERE id=? AND user_id=?",
                    (project_id if isinstance(project_id, int) else -1, user_id))
     if not rows:
         raise ValueError("Project not found.")
-    url, username, password, allow_write = rows[0]
+    url, username, password, allow_write, allow_run = rows[0]
     return {"url": url, "username": username, "password": _cipher().decrypt(password).decode(),
-            "allow_write": bool(allow_write)}
+            "allow_write": bool(allow_write), "allow_run": bool(allow_run)}
 
 
 def delete_project(user_id: int, project_id: int) -> None:
@@ -151,3 +155,7 @@ def delete_jira(user_id: int) -> None:
 
 def set_allow_write(user_id: int, project_id: int, allow: bool) -> None:
     _run("UPDATE projects SET allow_write=? WHERE id=? AND user_id=?", (int(allow), project_id, user_id))
+
+
+def set_allow_run(user_id: int, project_id: int, allow: bool) -> None:
+    _run("UPDATE projects SET allow_run=? WHERE id=? AND user_id=?", (int(allow), project_id, user_id))
