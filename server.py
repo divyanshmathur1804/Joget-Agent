@@ -284,6 +284,7 @@ def list_userviews(app_id: str, version: str, rows: int = 200) -> str:
 
 MAX_PAGES = 100
 MAX_MATCHES = 40
+MAX_MENUS = 60
 
 
 def _all_items(path: str) -> list[dict]:
@@ -763,8 +764,9 @@ def preview_replace_datalist(app_id: str, version: str, datalist_id: str, new_de
 
 
 @mcp.tool()
-def list_userview_menus(app_id: str, version: str, userview_id: str) -> str:
-    """List a userview's categories and menus: menu id, label, type and the form or list it uses."""
+def list_userview_menus(app_id: str, version: str, userview_id: str, query: str = "") -> str:
+    """Search a userview's menus by words in the category, id, label, type, form or list.
+    Without query, a large userview returns only its categories and how many menus each has."""
     defn = _load_definition("userview_page", app_id, version, userview_id)
     out = []
     for category, _, _, menu in _menus(defn):
@@ -773,6 +775,17 @@ def list_userview_menus(app_id: str, version: str, userview_id: str) -> str:
                  "label": props.get("label"), "type": str(menu.get("className", "")).rsplit(".", 1)[-1]}
         entry.update({k: v for k, v in props.items() if k in ("datalistId", "formId", "customId") and v})
         out.append(entry)
+    words = query.lower().split()
+    if words:
+        out = [e for e in out if all(w in " ".join(map(str, e.values())).lower() for w in words)]
+    elif len(out) > MAX_MENUS:
+        counts: dict[str, int] = {}
+        for e in out:
+            counts[str(e["category"])] = counts.get(str(e["category"]), 0) + 1
+        return json.dumps({"menus": len(out), "categories": counts,
+                           "note": "Too many to list. Call again with query."}, separators=(",", ":"))
+    if len(out) > MAX_MENUS:
+        return json.dumps({"matched": len(out), "first": out[:MAX_MENUS]}, separators=(",", ":"))
     return json.dumps(out, separators=(",", ":"))
 
 
@@ -1308,6 +1321,16 @@ def _post(path: str, params: dict) -> dict:
         raise RuntimeError(f"Joget returned a non-JSON reply: {r.text[:300]}")
 
 
+def _case_variables(body: dict) -> dict:
+    """Joget replies {"processId": ..., "variable": [{name: value}, ...]}; a single variable
+    may come without the array."""
+    items = body.get("variable") or []
+    stored: dict = {}
+    for item in items if isinstance(items, list) else [items]:
+        stored.update(item)
+    return stored
+
+
 @mcp.tool()
 def run_case_action(action_id: str) -> str:
     """Start the case or complete the task previewed under this id. Only call this after the
@@ -1344,8 +1367,7 @@ def run_case_action(action_id: str) -> str:
     if action["variables"]:
         try:
             body = _request(f"web/json/workflow/variable/list/{process_id}").json()
-            rows = body.get("data", body) if isinstance(body, dict) else body
-            stored = {r.get("id"): r.get("val") for r in (rows if isinstance(rows, list) else [rows])}
+            stored = _case_variables(body)
             wrong = [k for k, v in action["variables"].items() if stored.get(k) != v]
         except (RuntimeError, ValueError, AttributeError):
             wrong = list(action["variables"])

@@ -74,6 +74,12 @@ class Userview(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unique"):
             server.preview_add_menu("app", "1", "v", "m1", json.dumps(menu("m2", "Copy")))
 
+    def test_large_userviews_are_searched_not_dumped(self):
+        self.stored["categories"][0]["menus"] = [menu(f"x{i}", f"Item {i}") for i in range(200)]
+        summary = json.loads(server.list_userview_menus("app", "1", "v"))
+        self.assertEqual((summary["menus"], summary["categories"]), (200, {"Login": 200}))
+        self.assertEqual(json.loads(server.list_userview_menus("app", "1", "v", "item 199"))[0]["id"], "x199")
+
     def test_menus_are_listed(self):
         rows = json.loads(server.list_userview_menus("app", "1", "v"))
         self.assertEqual((rows[0]["id"], rows[0]["datalistId"], rows[0]["category"]), ("m1", "USLogin", "Login"))

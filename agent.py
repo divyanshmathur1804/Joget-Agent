@@ -52,6 +52,7 @@ SAFE_TOOLS = [
 
 SYSTEM_PROMPT = """You make changes to a Joget DX app using the joget tools.
 Find the app, version and item yourself; ask only if more than one could be meant.
+To find a userview menu, call list_userview_menus with a query word.
 To find a form or list, use find_forms or find_datalists with one or two distinctive
 words, and try other words if nothing matches. Use list_forms or list_datalists only
 when the user asks to see everything.

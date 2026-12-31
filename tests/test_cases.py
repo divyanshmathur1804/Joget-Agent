@@ -26,7 +26,7 @@ class Cases(unittest.TestCase):
             elif "assignment/list" in path:
                 body = {"data": self.mine, "total": len(self.mine)}
             else:
-                body = {"data": [{"id": "status", "val": self.stored}]}
+                body = {"processId": "p1", "variable": [{"other": "x"}, {"status": self.stored}]}
             return mock.Mock(json=lambda: body)
 
         def post(path, params):
