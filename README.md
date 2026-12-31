@@ -90,3 +90,10 @@ The server runs over stdio only.
 ```bash
 python -m unittest discover tests
 ```
+
+## What is remembered per project
+
+- Notes (`memory.json`): short facts the agent saves, such as which form you mean by a name. It reads them at the start of a conversation. View, add and delete them on the project's chat page.
+- Name lists (`cache.json`): forms, datalists and userview menus, kept for an hour and cleared after a save. Only used for searching; previews and saves read the current definition.
+
+Both are plain files in the project's backup folder and are deleted when you remove the project on the web page. Notes are sent to the Claude API with the conversation. They are not encrypted, so do not put passwords or customer data in them.

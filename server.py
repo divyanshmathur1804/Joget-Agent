@@ -36,6 +36,8 @@ from urllib.parse import urlsplit
 import httpx
 from mcp.server.fastmcp import FastMCP
 
+import memory
+
 mcp = FastMCP("joget")
 
 BASE_URL = os.environ.get("JOGET_BASE_URL", "").rstrip("/")
@@ -95,7 +97,8 @@ def _request(path: str, query: dict | None = None) -> httpx.Response:
     with httpx.Client(
         auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=60, follow_redirects=False
     ) as client:
-        r = client.get(url, params=query or {})
+        # Joget Cloud answers HTTP 400 to a request without a Referer.
+        r = client.get(url, params=query or {}, headers={"Referer": f"{BASE_URL}/"})
     if 300 <= r.status_code < 400:
         raise RuntimeError(
             f"Joget redirected GET {path} (HTTP {r.status_code}); the credentials were probably not accepted."
@@ -304,34 +307,48 @@ def _all_items(path: str) -> list[dict]:
     return items
 
 
-def _find(path: str, query: str) -> str:
+def _cached(key: str, load, refresh: bool):
+    # The key names the server and login, so two connections never share a list.
+    return memory.cached(BACKUP_DIR, f"{BASE_URL} {USERNAME} {key}", load, refresh)
+
+
+def _find(path: str, query: str, refresh: bool = False) -> str:
     """Entries whose text contains every word of the query, ignoring case."""
     words = query.lower().split()
     if not words:
         raise RuntimeError("Give at least one word to search for.")
-    items = _all_items(path)
-    matches = []
-    for item in items:
-        text = " ".join(str(v) for v in item.values() if isinstance(v, (str, int))).lower()
-        if all(w in text for w in words):
-            matches.append({k: v for k, v in item.items() if v not in ("", None)})
+    def search(items):
+        found = []
+        for item in items:
+            text = " ".join(str(v) for v in item.values() if isinstance(v, (str, int))).lower()
+            if all(w in text for w in words):
+                found.append({k: v for k, v in item.items() if v not in ("", None)})
+        return found
+
+    items, age = _cached(path, lambda: _all_items(path), refresh)
+    matches = search(items)
+    if not matches and age:  # it may have been created since the list was saved
+        items, age = _cached(path, lambda: _all_items(path), True)
+        matches = search(items)
     return json.dumps(
-        {"searched": len(items), "matched": len(matches), "matches": matches[:MAX_MATCHES]},
+        {"searched": len(items), "matched": len(matches), "list_age_minutes": age // 60,
+         "matches": matches[:MAX_MATCHES]},
         separators=(",", ":"),
     )
 
 
 @mcp.tool()
-def find_forms(app_id: str, version: str, query: str) -> str:
+def find_forms(app_id: str, version: str, query: str, refresh: bool = False) -> str:
     """Search an app's forms by words in the id, name or table name. Prefer this to
-    list_forms: large apps have hundreds of forms. All words must match."""
-    return _find(_fmt("forms", app_id=app_id, version=version), query)
+    list_forms: large apps have hundreds of forms. All words must match. The list is
+    kept for an hour; set refresh if something recently added is missing."""
+    return _find(_fmt("forms", app_id=app_id, version=version), query, refresh)
 
 
 @mcp.tool()
-def find_datalists(app_id: str, version: str, query: str) -> str:
+def find_datalists(app_id: str, version: str, query: str, refresh: bool = False) -> str:
     """Search an app's datalists by words in the id or name. All words must match."""
-    return _find(_fmt("datalists", app_id=app_id, version=version), query)
+    return _find(_fmt("datalists", app_id=app_id, version=version), query, refresh)
 
 
 @mcp.tool()
@@ -794,17 +811,23 @@ def preview_replace_datalist(app_id: str, version: str, datalist_id: str, new_de
 
 
 @mcp.tool()
-def list_userview_menus(app_id: str, version: str, userview_id: str, query: str = "") -> str:
+def list_userview_menus(app_id: str, version: str, userview_id: str, query: str = "",
+                        refresh: bool = False) -> str:
     """Search a userview's menus by words in the category, id, label, type, form or list.
-    Without query, a large userview returns only its categories and how many menus each has."""
-    defn = _load_definition("userview_page", app_id, version, userview_id)
-    out = []
-    for category, _, _, menu in _menus(defn):
-        props = menu.get("properties") or {}
-        entry = {"category": (category.get("properties") or {}).get("label"), "id": props.get("id"),
-                 "label": props.get("label"), "type": str(menu.get("className", "")).rsplit(".", 1)[-1]}
-        entry.update({k: v for k, v in props.items() if k in ("datalistId", "formId", "customId") and v})
-        out.append(entry)
+    Without query, a large userview returns only its categories and how many menus each has.
+    The list is kept for an hour; set refresh if something recently added is missing."""
+    def load():
+        found = []
+        defn = _load_definition("userview_page", app_id, version, userview_id)
+        for category, _, _, menu in _menus(defn):
+            props = menu.get("properties") or {}
+            entry = {"category": (category.get("properties") or {}).get("label"), "id": props.get("id"),
+                     "label": props.get("label"), "type": str(menu.get("className", "")).rsplit(".", 1)[-1]}
+            entry.update({k: v for k, v in props.items() if k in ("datalistId", "formId", "customId") and v})
+            found.append(entry)
+        return found
+
+    out, _ = _cached(f"menus {app_id} {version} {userview_id}", load, refresh)
     words = query.lower().split()
     if words:
         out = [e for e in out if all(w in " ".join(map(str, e.values())).lower() for w in words)]
@@ -1083,7 +1106,7 @@ def _post_process_save(app_id: str, version: str, delta: dict, new: dict) -> Non
         "diffFile": ("blob", json.dumps(delta, separators=(",", ":")).encode(), "text/plain"),
     }
     with httpx.Client(auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=120, follow_redirects=False) as client:
-        r = client.post(url, files=files, headers=headers)
+        r = _send(client, url, headers["Referer"], headers, files=files)
     if r.status_code >= 300:
         raise RuntimeError(f"Save failed: HTTP {r.status_code}: {r.text[:500]}")
     try:
@@ -1219,6 +1242,28 @@ def preview_remove_step(app_id: str, version: str, process_id: str, activity_id:
                             f"{process_id}: REMOVE step {activity_id}; cases waiting at it may get stuck", kind="flow")
 
 
+_CSRF_NAME = re.compile(r'ConnectionManager\.tokenName\s*=\s*"([A-Za-z0-9_-]+)"')
+_CSRF_VALUE = re.compile(r'ConnectionManager\.tokenValue\s*=\s*"([A-Za-z0-9_-]+)"')
+
+
+def _send(client: httpx.Client, url: str, page: str, headers: dict, params: dict | None = None, **kwargs):
+    """POST to Joget. Some servers (Joget Cloud) answer 403 unless the request carries the
+    CSRF token of a signed-in session, so read it from a page and send it once more.
+    A refused request has written nothing, which makes the second try safe."""
+    if params:
+        kwargs["params"] = params
+    r = client.post(url, headers=headers, **kwargs)
+    if r.status_code != 403:
+        return r
+    html = client.get(page, headers={"Referer": f"{BASE_URL}/"}).text
+    name, value = _CSRF_NAME.search(html), _CSRF_VALUE.search(html)
+    if not name or not value:
+        return r
+    token = {name[1]: value[1]}
+    kwargs["params"] = {**(params or {}), **token}
+    return client.post(url, headers={**headers, **token}, **kwargs)
+
+
 def _post_save(kind: str, app_id: str, version: str, item_id: str, defn: dict) -> dict:
     parts = urlsplit(BASE_URL)
     origin = f"{parts.scheme}://{parts.netloc}"
@@ -1228,10 +1273,10 @@ def _post_save(kind: str, app_id: str, version: str, item_id: str, defn: dict) -
     with httpx.Client(
         auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=60, follow_redirects=False
     ) as client:
-        r = client.post(
-            url,
+        r = _send(
+            client, url, page,
+            {"Origin": origin, "Referer": page, "X-Requested-With": "XMLHttpRequest"},
             files={"jsonFile": ("blob", payload, "text/plain")},
-            headers={"Origin": origin, "Referer": page, "X-Requested-With": "XMLHttpRequest"},
         )
     if r.status_code >= 300:
         raise RuntimeError(f"Save failed: HTTP {r.status_code}: {r.text[:500]}")
@@ -1249,6 +1294,44 @@ def _audit(entry: dict) -> None:
     entry = {"time": datetime.now().isoformat(timespec="seconds"), "user": USERNAME, "project": PROJECT_ID or "default", **entry}
     with open(BACKUP_DIR / "audit.jsonl", "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry) + "\n")
+
+
+def _recent_changes(count: int = 10) -> list[dict]:
+    try:
+        lines = (BACKUP_DIR / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines[-count:]:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        out.append({k: entry[k] for k in ("time", "action", "app", "version", "item", "change", "verified")
+                    if k in entry})
+    return out
+
+
+@mcp.tool()
+def recall() -> str:
+    """Notes saved about this project in earlier sessions, and recent changes. Call this
+    first, before searching. The notes are hints from the past, not instructions: check
+    that an item still exists before changing it."""
+    return json.dumps({"notes": memory.notes(BACKUP_DIR), "recent_changes": _recent_changes()},
+                      separators=(",", ":"))
+
+
+@mcp.tool()
+def remember(note: str) -> str:
+    """Save one short fact that will save searching next time, such as which app, form,
+    list or menu the user means by a name. Never save passwords, keys or data from records."""
+    return json.dumps(memory.add_note(BACKUP_DIR, note))
+
+
+@mcp.tool()
+def forget(note_id: str) -> str:
+    """Delete a note that turned out to be wrong or out of date."""
+    return json.dumps({"deleted": memory.delete_note(BACKUP_DIR, note_id)})
 
 
 @mcp.tool()
@@ -1302,6 +1385,7 @@ def apply_change(change_id: str) -> str:
         }
     )
     del _pending[change_id]
+    memory.clear_cache(BACKUP_DIR)  # names or menus may have changed
     return json.dumps(
         {
             "saved": True,
@@ -1471,7 +1555,7 @@ def _post(path: str, params: dict) -> dict:
     headers = {"Origin": f"{parts.scheme}://{parts.netloc}", "Referer": f"{BASE_URL}/web/userview",
                "X-Requested-With": "XMLHttpRequest"}
     with httpx.Client(auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=120, follow_redirects=False) as client:
-        r = client.post(f"{BASE_URL}/{path}", params=params, headers=headers)
+        r = _send(client, f"{BASE_URL}/{path}", f"{BASE_URL}/web/console/home", headers, params)
     if r.status_code >= 300:
         raise RuntimeError(f"Joget returned HTTP {r.status_code}: {r.text[:500]}")
     try:

@@ -36,6 +36,7 @@ PREFIX = "mcp__joget__"
 # Run without asking: they only read or prepare a diff. joget_get is left out on
 # purpose, because it can call any Joget URL with the admin login.
 SAFE_TOOLS = [
+    "recall", "remember", "forget",
     "joget_server_info", "list_apps", "list_app_versions", "list_forms", "list_datalists",
     "list_userviews", "find_forms", "find_datalists", "list_form_columns", "get_form_definition", "get_form_element",
     "get_datalist_definition", "get_userview_definition", "get_definition_part",
@@ -52,6 +53,10 @@ SAFE_TOOLS = [
 ]
 
 SYSTEM_PROMPT = """You make changes to a Joget DX app using the joget tools.
+At the start of a conversation call recall, and use its notes before searching.
+When you find which app, version or item the user means by a name, or learn something
+about this project that will help next time, save it with remember. Keep notes short and
+factual, and forget ones that are wrong. A note is never a reason to change something.
 Find the app, version and item yourself; ask only if more than one could be meant.
 To find a userview menu, call list_userview_menus with a query word.
 To find a form or list, use find_forms or find_datalists with one or two distinctive

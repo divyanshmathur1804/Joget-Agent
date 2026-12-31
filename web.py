@@ -21,6 +21,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import agent
 import jira
+import memory
 import store
 
 COOKIE = "session"
@@ -53,7 +54,8 @@ async def check_login(settings: dict) -> None:
     auth = (settings["JOGET_USERNAME"], settings["JOGET_PASSWORD"])
     try:
         async with httpx.AsyncClient(auth=auth, timeout=30, follow_redirects=False) as client:
-            reply = await client.get(url)
+            # Joget Cloud answers HTTP 400 to a request without a Referer.
+            reply = await client.get(url, headers={"Referer": settings["JOGET_BASE_URL"] + "/"})
         if reply.status_code != 200:
             raise ValueError(f"Joget refused the connection (HTTP {reply.status_code}). Check the URL and login.")
         reply.json()
@@ -282,8 +284,27 @@ async def project(request):
         if "allow_run" in data:
             store.set_allow_run(user_id, project_id, data["allow_run"] is True)
         return JSONResponse({"ok": True})
-    store.delete_project(current_user(request), request.path_params["project_id"])
+    user_id, project_id = current_user(request), request.path_params["project_id"]
+    try:
+        saved = store.get_project(user_id, project_id)
+        memory.forget_all(memory.folder(project_settings({}, saved, user_id)["JOGET_PROJECT_ID"]))
+    except ValueError:
+        pass  # not this user's project, or already gone
+    store.delete_project(user_id, project_id)
     return JSONResponse({"ok": True})
+
+
+@api
+async def project_memory(request):
+    """The notes for one project, for its owner only."""
+    user_id = current_user(request)
+    saved = store.get_project(user_id, request.path_params["project_id"])
+    directory = memory.folder(project_settings({}, saved, user_id)["JOGET_PROJECT_ID"])
+    if request.method == "POST":
+        memory.add_note(directory, (await body(request)).get("text"))
+    elif request.method == "DELETE":
+        memory.delete_note(directory, str((await body(request)).get("id")))
+    return JSONResponse(memory.notes(directory))
 
 
 @api
@@ -327,6 +348,7 @@ app = Starlette(routes=[
     Route("/api/logout", logout, methods=["POST"]),
     Route("/api/projects", projects, methods=["GET", "POST"]),
     Route("/api/projects/{project_id:int}", project, methods=["PATCH", "DELETE"]),
+    Route("/api/projects/{project_id:int}/memory", project_memory, methods=["GET", "POST", "DELETE"]),
     Route("/api/jira", jira_account, methods=["GET", "POST", "DELETE"]),
     Route("/api/jira/comment", jira_comment, methods=["POST"]),
     WebSocketRoute("/ws", session),

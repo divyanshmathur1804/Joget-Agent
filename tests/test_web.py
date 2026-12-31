@@ -48,6 +48,9 @@ class Web(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        folder = mock.patch.dict(os.environ, {"JOGET_BACKUP_DIR": str(Path(tmp.name) / "backups")})
+        folder.start()
+        self.addCleanup(folder.stop)
         self.data = Path(tmp.name)
         for patcher in (
             mock.patch.dict(os.environ, {"AGENT_DATA_DIR": tmp.name, "APP_SECRET_KEY": ""}),
@@ -121,6 +124,17 @@ class Web(unittest.TestCase):
         self.assertFalse(saving())
         alice.patch(url, json={"allow_write": True}, headers=GOOD)
         self.assertTrue(saving())
+
+    def test_notes_belong_to_the_project_owner(self):
+        alice, bob = self.user("a@x.test"), self.user("b@x.test")
+        url = f"/api/projects/{self.add(alice)}/memory"
+        notes = alice.post(url, json={"text": "loan form is appForm"}, headers=GOOD).json()
+        self.assertEqual(alice.get(url, headers=GOOD).json(), notes)
+        self.assertEqual(bob.get(url, headers=GOOD).status_code, 400)
+        bob.request("DELETE", url, json={"id": notes[0]["id"]}, headers=GOOD)
+        self.assertEqual(len(alice.get(url, headers=GOOD).json()), 1)
+        left = alice.request("DELETE", url, json={"id": notes[0]["id"]}, headers=GOOD).json()
+        self.assertEqual(left, [])
 
     def test_wrong_password_and_duplicate_email(self):
         client = self.user()

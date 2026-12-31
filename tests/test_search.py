@@ -1,6 +1,7 @@
 """Search by name across paged lists. No Joget needed."""
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -26,7 +27,9 @@ def joget(data_for):
 class Search(unittest.TestCase):
     def find(self, data_for, query):
         request, calls = joget(data_for)
-        with mock.patch.object(server, "_request", request):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "BACKUP_DIR", Path(tmp)), \
+                mock.patch.object(server, "_request", request):
             return json.loads(server.find_forms("app", "1", query)), calls
 
     def test_reads_every_page(self):
