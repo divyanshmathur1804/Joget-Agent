@@ -1,6 +1,6 @@
 # Joget MCP server
 
-Lets an AI assistant read a Joget DX app and make guarded changes to forms and datalists through MCP.
+Lets an AI assistant read a Joget DX app and make guarded changes to forms, datalists and userviews through MCP.
 
 ## Tools
 
@@ -9,9 +9,9 @@ Lets an AI assistant read a Joget DX app and make guarded changes to forms and d
 | Apps | `list_apps`, `list_app_versions`, `joget_server_info` |
 | Forms | `find_forms`, `list_forms`, `list_form_columns`, `get_form_definition`, `get_form_element` |
 | Datalists | `find_datalists`, `list_datalists`, `get_datalist_definition` |
-| Userviews (read only) | `list_userviews`, `get_userview_definition` |
+| Userviews | `list_userviews`, `get_userview_definition`, `list_userview_menus`, `get_userview_menu` |
 | Explore | `get_definition_part`, `joget_get` |
-| Preview a change | `preview_set_form_property`, `preview_add_form_element`, `preview_replace_form_element`, `preview_replace_form`, `preview_set_datalist_property`, `preview_replace_datalist` |
+| Preview a change | `preview_set_form_property`, `preview_add_form_element`, `preview_replace_form_element`, `preview_replace_form`, `preview_set_datalist_property`, `preview_replace_datalist`, `preview_set_menu_property`, `preview_set_userview_property`, `preview_replace_menu`, `preview_add_menu` |
 | Save and undo | `apply_change`, `list_backups`, `preview_restore_backup` |
 
 ## How changes work
@@ -20,7 +20,7 @@ Lets an AI assistant read a Joget DX app and make guarded changes to forms and d
 2. After you approve, `apply_change` checks the item is unchanged, writes a backup, saves and reads it back.
 3. To undo, use `list_backups`, then `preview_restore_backup`, then `apply_change`.
 
-Tested against Joget DX 9 forms. Datalist and userview reading is less tested.
+Tested against Joget DX 9 forms. Datalists are less tested. Userview saving has not yet been tried against a live server.
 
 ## Several projects
 

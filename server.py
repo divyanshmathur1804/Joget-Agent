@@ -1,4 +1,4 @@
-"""Joget MCP server (reads, plus guarded form writes).
+"""Joget MCP server (reads, plus guarded form, datalist and userview writes).
 
 Config comes from environment variables only, never from chat:
   JOGET_BASE_URL     e.g. https://your-server/jw   (no trailing slash)
@@ -66,14 +66,17 @@ PATHS = {
     # falls back to the builder page if it does not answer).
     "form_json": "web/json/console/app/{app_id}/{version}/form/{item_id}/json",
     "datalist_json": "web/json/console/app/{app_id}/{version}/datalist/{item_id}/json",
-    "userview_json": "web/json/console/app/{app_id}/{version}/userview/{item_id}/json",
+    "userview_json": "web/json/console/app/{app_id}/{version}/userview/builder/{item_id}/json",
     # Confirmed: multipart upload, one part "jsonFile", Basic auth, no CSRF token needed.
     "form_save": "web/fbuilder/app/{app_id}/{version}/form/{item_id}/save",
     # Confirmed: same multipart "jsonFile" upload; reply is {"data": "...", "success": true}.
     "datalist_save": "web/console/app/{app_id}/{version}/datalist/builderSave/{item_id}",
+    # From Joget's UserviewBuilderWebController; same upload as above. Not yet tried live.
+    "userview_save": "web/console/app/{app_id}/{version}/userview/builderSave/{item_id}",
 }
 
 FORM_CLASS = "org.joget.apps.form.model.Form"
+USERVIEW_CLASS = "org.joget.apps.userview.model.Userview"
 
 
 def _request(path: str, query: dict | None = None) -> httpx.Response:
@@ -231,7 +234,7 @@ def joget_server_info() -> str:
             "username_set": bool(USERNAME),
             "password_set": bool(PASSWORD),
             "verify_tls": VERIFY_TLS,
-            "mode": "read-write (forms, datalists)" if ALLOW_WRITE else "read-only",
+            "mode": "read-write (forms, datalists, userviews)" if ALLOW_WRITE else "read-only",
             "backup_dir": str(BACKUP_DIR),
             "pending_changes": len(_pending),
         },
@@ -453,6 +456,66 @@ def _check_name(value: str) -> None:
         raise RuntimeError(f"Invalid id or version: {value!r}")
 
 
+def _menus(defn: dict):
+    """Yields (category, menu list, position, menu) for every userview menu."""
+    for category in defn.get("categories") or []:
+        menus = category.get("menus") or []
+        for i, menu in enumerate(menus):
+            yield category, menus, i, menu
+
+
+def _menu_id(menu: dict) -> str | None:
+    return (menu.get("properties") or {}).get("id")
+
+
+def _find_menu(defn: dict, menu_id: str):
+    for found in _menus(defn):
+        if _menu_id(found[3]) == menu_id:
+            return found
+    raise RuntimeError(f"No menu with id '{menu_id}'. Use list_userview_menus to see them.")
+
+
+def _permissions(node: Any, path: str = "") -> dict:
+    """Every setting whose name mentions permission, wherever it sits."""
+    found = {}
+    if isinstance(node, dict):
+        for key, value in node.items():
+            here = f"{path}.{key}"
+            if "permission" in key.lower():
+                found[here] = _canon(value)
+            else:
+                found.update(_permissions(value, here))
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            # Name list entries by id, so reordering menus is not reported as a change.
+            ident = (value.get("properties") or {}).get("id") if isinstance(value, dict) else None
+            found.update(_permissions(value, f"{path}.{ident or i}"))
+    return found
+
+
+def _check_userview(new: Any, userview_id: str, base: dict) -> list[str]:
+    if not isinstance(new, dict) or new.get("className") != USERVIEW_CLASS:
+        raise RuntimeError(f"Definition must be a userview (className {USERVIEW_CLASS}).")
+    got = (new.get("properties") or {}).get("id")
+    if got != userview_id:
+        raise RuntimeError(f"The userview id must stay '{userview_id}' (got '{got}').")
+    new_ids = [_menu_id(m) for *_, m in _menus(new)]
+    old_ids = [_menu_id(m) for *_, m in _menus(base)]
+    duplicates = sorted({str(i) for i in new_ids if new_ids.count(i) > 1 and old_ids.count(i) <= 1})
+    if duplicates:
+        raise RuntimeError(f"Menu ids must be unique, repeated: {', '.join(duplicates)}")
+    warnings = []
+    removed = [str(i) for i in old_ids if i not in new_ids]
+    if removed:
+        warnings.append(f"these menus are REMOVED: {', '.join(removed)}")
+    if _permissions(base) != _permissions(new):
+        warnings.append("permission settings change: this affects who can see or use pages.")
+    return warnings
+
+
+_CHECKS = {"form": _check_form, "datalist": _check_datalist, "userview": _check_userview}
+
+
 def _register_change(
     app_id: str, version: str, item_id: str, base: dict, new: dict, note: str, kind: str = "form"
 ) -> str:
@@ -461,7 +524,7 @@ def _register_change(
     now = time.time()
     for key in [k for k, v in _pending.items() if now - v["created"] > PENDING_TTL_SECONDS]:
         del _pending[key]
-    warnings = _check_form(new, item_id, base) if kind == "form" else _check_datalist(new, item_id, base)
+    warnings = _CHECKS[kind](new, item_id, base)
     change_id = uuid.uuid4().hex[:8]
     _pending[change_id] = {
         "created": now,
@@ -641,6 +704,98 @@ def preview_replace_datalist(app_id: str, version: str, datalist_id: str, new_de
     )
 
 
+# ---- userview changes --------------------------------------------------------
+
+
+@mcp.tool()
+def list_userview_menus(app_id: str, version: str, userview_id: str) -> str:
+    """List a userview's categories and menus: menu id, label, type and the form or list it uses."""
+    defn = _load_definition("userview_page", app_id, version, userview_id)
+    out = []
+    for category, _, _, menu in _menus(defn):
+        props = menu.get("properties") or {}
+        entry = {"category": (category.get("properties") or {}).get("label"), "id": props.get("id"),
+                 "label": props.get("label"), "type": str(menu.get("className", "")).rsplit(".", 1)[-1]}
+        entry.update({k: v for k, v in props.items() if k in ("datalistId", "formId", "customId") and v})
+        out.append(entry)
+    return json.dumps(out, separators=(",", ":"))
+
+
+@mcp.tool()
+def get_userview_menu(app_id: str, version: str, userview_id: str, menu_id: str) -> str:
+    """Get the JSON of one userview menu, by its id."""
+    defn = _load_definition("userview_page", app_id, version, userview_id)
+    return json.dumps(_find_menu(defn, menu_id)[3], separators=(",", ":"))
+
+
+def _userview_copy(app_id: str, version: str, userview_id: str) -> tuple[dict, dict]:
+    base = _load_definition("userview_page", app_id, version, userview_id)
+    return base, copy.deepcopy(base)
+
+
+def _set_property(target: dict, property_path: str, value: Any, value_is_json: bool) -> None:
+    if value_is_json and isinstance(value, str):
+        value = json.loads(value)
+    value, _ = _match_existing_type(target, property_path, value)
+    _set_path(target, property_path, value)
+
+
+def _element(element_json: str) -> dict:
+    element = json.loads(element_json)
+    if not isinstance(element, dict) or "className" not in element or not _menu_id(element):
+        raise RuntimeError("menu_json must be an object with a className and properties.id.")
+    return element
+
+
+@mcp.tool()
+def preview_set_menu_property(
+    app_id: str, version: str, userview_id: str, menu_id: str, property_path: str,
+    value: Any, value_is_json: bool = False,
+) -> str:
+    """Preview changing one property of a userview menu. property_path is relative to the
+    menu's properties, e.g. 'label' or 'datalistId'. Writes nothing."""
+    base, new = _userview_copy(app_id, version, userview_id)
+    _set_property(_find_menu(new, menu_id)[3].setdefault("properties", {}), property_path, value, value_is_json)
+    return _register_change(app_id, version, userview_id, base, new,
+                            f"set menu {menu_id}.{property_path}", kind="userview")
+
+
+@mcp.tool()
+def preview_set_userview_property(
+    app_id: str, version: str, userview_id: str, property_path: str,
+    value: Any, value_is_json: bool = False,
+) -> str:
+    """Preview changing a userview-wide setting (theme, custom CSS or JavaScript, names).
+    property_path is dotted from the top level, e.g. 'setting.properties.theme...'; read it
+    first with get_definition_part. Writes nothing."""
+    base, new = _userview_copy(app_id, version, userview_id)
+    _set_property(new, property_path, value, value_is_json)
+    return _register_change(app_id, version, userview_id, base, new, f"set {property_path}", kind="userview")
+
+
+@mcp.tool()
+def preview_replace_menu(app_id: str, version: str, userview_id: str, menu_id: str, menu_json: str) -> str:
+    """Preview replacing one userview menu with new JSON. Writes nothing."""
+    base, new = _userview_copy(app_id, version, userview_id)
+    _, menus, index, _ = _find_menu(new, menu_id)
+    menus[index] = _element(menu_json)
+    return _register_change(app_id, version, userview_id, base, new, f"replace menu {menu_id}", kind="userview")
+
+
+@mcp.tool()
+def preview_add_menu(
+    app_id: str, version: str, userview_id: str, after_menu_id: str, menu_json: str
+) -> str:
+    """Preview adding a menu right after an existing one, in the same category. Copy an
+    existing menu's JSON as a template and give it a new properties.id. Writes nothing."""
+    base, new = _userview_copy(app_id, version, userview_id)
+    _, menus, index, _ = _find_menu(new, after_menu_id)
+    menu = _element(menu_json)
+    menus.insert(index + 1, menu)
+    return _register_change(app_id, version, userview_id, base, new,
+                            f"add menu {_menu_id(menu)} after {after_menu_id}", kind="userview")
+
+
 def _post_save(kind: str, app_id: str, version: str, item_id: str, defn: dict) -> dict:
     parts = urlsplit(BASE_URL)
     origin = f"{parts.scheme}://{parts.netloc}"
@@ -675,7 +830,7 @@ def _audit(entry: dict) -> None:
 
 @mcp.tool()
 def apply_change(change_id: str) -> str:
-    """Apply a previewed change (form or datalist). Only call this after the user has seen
+    """Apply a previewed change (form, datalist or userview). Only call this after the user has seen
     the diff and agreed. Re-checks the item is unchanged since the preview, writes a backup,
     saves, then reads it back to verify."""
     if not ALLOW_WRITE:
@@ -692,8 +847,8 @@ def apply_change(change_id: str) -> str:
     if _canon(current) != ch["base_canon"]:
         raise RuntimeError(f"The {kind} changed in Joget after the preview. Nothing was saved. Run the preview again.")
 
-    # Forms keep the plain id as file stem; datalists are prefixed (ids cannot contain a dot).
-    stem = item_id if kind == "form" else f"datalist.{item_id}"
+    # Forms keep the plain id as file stem; other kinds are prefixed (ids cannot contain a dot).
+    stem = item_id if kind == "form" else f"{kind}.{item_id}"
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = BACKUP_DIR / app_id / f"{stem}__v{version}__{stamp}.json"
     backup.parent.mkdir(parents=True, exist_ok=True)
@@ -731,8 +886,8 @@ def apply_change(change_id: str) -> str:
 
 @mcp.tool()
 def list_backups(app_id: str = "", item_id: str = "") -> str:
-    """List saved backups of forms and datalists (newest first), optionally filtered by app
-    and item id. Datalist backups are named datalist.<id>__v..."""
+    """List saved backups (newest first), optionally filtered by app and item id. Datalist
+    and userview backups are named datalist.<id>__v... and userview.<id>__v..."""
     if not BACKUP_DIR.exists():
         return "[]"
     files = sorted(BACKUP_DIR.glob("*/*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -740,7 +895,8 @@ def list_backups(app_id: str = "", item_id: str = "") -> str:
     for f in files:
         if app_id and f.parent.name != app_id:
             continue
-        if item_id and not (f.name.startswith(f"{item_id}__") or f.name.startswith(f"datalist.{item_id}__")):
+        prefixes = tuple(f"{p}{item_id}__" for p in ("", "datalist.", "userview."))
+        if item_id and not f.name.startswith(prefixes):
             continue
         out.append(str(f.relative_to(BACKUP_DIR)))
     return json.dumps(out[:100], indent=2)
@@ -748,7 +904,7 @@ def list_backups(app_id: str = "", item_id: str = "") -> str:
 
 @mcp.tool()
 def preview_restore_backup(backup_file: str) -> str:
-    """Preview restoring a form or datalist from a backup (name from list_backups). Writes
+    """Preview restoring a form, datalist or userview from a backup (name from list_backups). Writes
     nothing; apply with apply_change."""
     path = (BACKUP_DIR / backup_file).resolve()
     # Exactly <this project>/<app>/<file>, so one project cannot read another's backups.
@@ -758,8 +914,10 @@ def preview_restore_backup(backup_file: str) -> str:
     if not m:
         raise RuntimeError("Unrecognised backup file name.")
     stem = m["stem"]
-    kind = "datalist" if stem.startswith("datalist.") else "form"
-    item_id = stem.split(".", 1)[1] if kind == "datalist" else stem
+    kind, item_id = "form", stem
+    for prefix in ("datalist", "userview"):
+        if stem.startswith(prefix + "."):
+            kind, item_id = prefix, stem[len(prefix) + 1:]
     app_id, version = path.parent.name, m["version"]
     new = json.loads(path.read_text(encoding="utf-8"))
     base = _load_definition(f"{kind}_page", app_id, version, item_id)
