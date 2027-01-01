@@ -17,3 +17,6 @@ audit.jsonl
 *.bak
 *.java
 *.xlsx
+
+# Web interface
+frontend/node_modules/

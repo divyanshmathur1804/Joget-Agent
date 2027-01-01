@@ -1,4 +1,5 @@
 """Accounts, project ownership and approval flow, with Claude and Joget faked."""
+import asyncio
 import os
 import sys
 import tempfile
@@ -85,6 +86,82 @@ class Web(unittest.TestCase):
                 ask = ws.receive_json()
                 ws.send_json({"type": "answer", "id": ask["id"], "ok": ok})
                 self.assertEqual(ws.receive_json()["behavior"], expected)
+
+    def new_chat(self, client, project, app="crm"):
+        return client.post(f"/api/projects/{project}/chats", json={"app_id": app, "app_name": "CRM"},
+                           headers=GOOD).json()["id"]
+
+    def say(self, client, project, chat, text):
+        with self.socket(client) as ws:
+            ws.send_json({"type": "connect", "project_id": project, "chat_id": chat})
+            ws.receive_json()
+            ws.send_json({"type": "task", "text": text})
+            ask = ws.receive_json()
+            ws.send_json({"type": "task", "text": "another"})
+            self.assertIn("Wait", ws.receive_json()["text"])
+            ws.send_json({"type": "answer", "id": ask["id"], "ok": False})
+            ws.receive_json()
+
+    def test_a_chat_keeps_its_tasks_for_its_owner(self):
+        alice, bob = self.user("a@x.test"), self.user("b@x.test")
+        project = self.add(alice)
+        chat = self.new_chat(alice, project)
+        self.say(alice, project, chat, "change it")
+        self.say(alice, project, chat, "and again")
+        [listed] = alice.get(f"/api/projects/{project}/chats", headers=GOOD).json()
+        self.assertEqual((listed["app_id"], listed["title"]), ("crm", "change it"))
+        tasks = alice.get(f"/api/chats/{chat}", headers=GOOD).json()["tasks"]
+        self.assertEqual([t["title"] for t in tasks], ["change it", "and again"])
+        self.assertEqual([e["type"] for e in tasks[0]["events"]][:3], ["request", "approve", "answer"])
+        self.assertEqual(bob.get(f"/api/projects/{project}/chats", headers=GOOD).json(), [])
+        self.assertEqual(bob.get(f"/api/chats/{chat}", headers=GOOD).status_code, 400)
+        bob.request("DELETE", f"/api/chats/{chat}", json={}, headers=GOOD)
+        self.assertEqual(alice.get(f"/api/chats/{chat}", headers=GOOD).status_code, 200)
+        with self.socket(bob) as ws:
+            ws.send_json({"type": "connect", "project_id": self.add(bob), "chat_id": chat})
+            self.assertEqual(ws.receive_json()["text"], "Chat not found.")
+
+    def test_a_new_session_is_told_the_app_and_what_came_before(self):
+        prompts = []
+
+        class Remembering(FakeClient):
+            async def query(self, task):
+                prompts.append(task)
+
+        client = self.user()
+        project = self.add(client)
+        chat = self.new_chat(client, project)
+        with mock.patch.object(web, "ClaudeSDKClient", Remembering):
+            self.say(client, project, chat, "add stripe")
+            self.say(client, project, chat, "payment link")
+        self.assertIn("app with id crm", prompts[0])
+        self.assertNotIn("earlier_in_this_chat", prompts[0])
+        self.assertIn("User: add stripe", prompts[1])
+        self.assertTrue(prompts[1].endswith("payment link"))
+
+    def test_old_tasks_become_chats(self):
+        import sqlite3
+        client = self.user()
+        project = self.add(client)
+        db = sqlite3.connect(self.data / "agent.db")
+        db.executescript("DROP TABLE tasks; DELETE FROM chats;"
+                         "CREATE TABLE tasks(id INTEGER PRIMARY KEY, user_id INTEGER, project_id INTEGER, title TEXT,"
+                         " ticket TEXT, status TEXT, created REAL, updated REAL, events TEXT);"
+                         f"INSERT INTO tasks VALUES (7, 1, {project}, 'old one', NULL, 'done', 1, 1, '[]');")
+        db.close()
+        [chat] = client.get(f"/api/projects/{project}/chats", headers=GOOD).json()
+        self.assertEqual((chat["title"], chat["status"]), ("old one", "done"))
+
+    def test_saves_are_reported_from_the_tool_result(self):
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        approvals = web.WebApprovals(send)
+        asyncio.run(approvals.record_preview({"tool_name": "mcp__joget__apply_change",
+                                              "tool_response": '{"saved": true, "verified_by_readback": true}'}))
+        self.assertEqual((sent[0]["type"], sent[0]["verified"]), ("saved", True))
 
     def test_users_cannot_reach_each_others_projects(self):
         alice, bob = self.user("a@x.test"), self.user("b@x.test")

@@ -22,6 +22,14 @@ MAX_OUTPUT_CHARS = 100_000
 GATED = ("apply_change", "run_case_action")
 
 
+def _arguments(text: str) -> dict:
+    try:
+        value = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 class OpenAIClient:
     def __init__(self, settings: dict[str, str], approvals: agent.Approvals):
         self.settings = settings
@@ -88,7 +96,7 @@ class OpenAIClient:
             self.history += [item.model_dump(exclude_none=True) for item in response.output]
             calls = [item for item in response.output if item.type == "function_call"]
             blocks = [TextBlock(response.output_text)] if response.output_text else []
-            blocks += [ToolUseBlock(id=c.call_id, name=agent.PREFIX + c.name, input={}) for c in calls]
+            blocks += [ToolUseBlock(id=c.call_id, name=agent.PREFIX + c.name, input=_arguments(c.arguments)) for c in calls]
             yield AssistantMessage(content=blocks, model=self.model)
             if not calls:
                 yield self._result(turn, response.status != "completed")

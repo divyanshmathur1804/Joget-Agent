@@ -9,6 +9,8 @@ network it needs HTTPS, sign-up and login limits, and checks on which URLs it ma
 import asyncio
 import hashlib
 import json
+import re
+import time
 import uuid
 
 import httpx
@@ -16,7 +18,8 @@ import uvicorn
 from claude_agent_sdk import AssistantMessage, ClaudeSDKClient, ResultMessage, TextBlock, ToolUseBlock
 from starlette.applications import Starlette
 from starlette.responses import FileResponse, JSONResponse, Response
-from starlette.routing import Route, WebSocketRoute
+from starlette.routing import Mount, Route, WebSocketRoute
+from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import agent
@@ -66,6 +69,55 @@ async def check_login(settings: dict) -> None:
         raise ValueError(f"Could not reach Joget: {type(exc).__name__}")
 
 
+async def list_apps(settings: dict) -> list[dict]:
+    url = settings["JOGET_BASE_URL"] + "/web/json/console/app/list"
+    auth = (settings["JOGET_USERNAME"], settings["JOGET_PASSWORD"])
+    try:
+        async with httpx.AsyncClient(auth=auth, timeout=30, follow_redirects=False) as client:
+            reply = await client.get(url, headers={"Referer": settings["JOGET_BASE_URL"] + "/"})
+        data = reply.json().get("data") or [] if reply.status_code == 200 else None
+    except (httpx.HTTPError, ValueError, AttributeError):
+        data = None
+    if data is None:
+        raise ValueError("Could not read the apps from Joget. Check the connection or your VPN.")
+    data = data if isinstance(data, list) else [data]  # Joget sends one item without a list
+    apps = [{"id": str(a.get("id", "")), "name": str(a.get("name") or a.get("id", ""))} for a in data]
+    return sorted((a for a in apps if a["id"]), key=lambda a: a["name"].lower())
+
+
+def recap(tasks: list[dict], limit: int = 12000) -> str:
+    """What happened earlier in a chat, for a model session that was not there."""
+    parts = []
+    for task in tasks:
+        lines = [f"User: {task['title']}"]
+        texts = [e["text"] for e in task["events"] if e["type"] == "text"]
+        if texts:
+            lines.append(f"Agent: {texts[-1][:1500]}")
+        for event in task["events"]:
+            if event["type"] == "saved":
+                lines.append(f"(Saved to Joget. Backup: {event.get('backup')}.)")
+            elif event["type"] == "answer" and not event["ok"]:
+                lines.append("(The user declined that change.)")
+        if task["status"] in ("stopped", "failed"):
+            lines.append(f"(This request {task['status']} before finishing.)")
+        parts.append("\n".join(lines))
+    while len(parts) > 1 and sum(map(len, parts)) > limit:
+        parts.pop(0)
+    return "\n\n".join(parts)
+
+
+def with_context(prompt: str, chat: dict, earlier: list[dict]) -> str:
+    """The first message of a model session says which app the chat is about and what came before."""
+    head = ""
+    if chat["app_id"]:
+        head += (f"This chat is about the Joget app with id {chat['app_id']}. "
+                 "Work in that app unless the user clearly names another.\n\n")
+    if earlier:
+        head += ("<earlier_in_this_chat>\n" + recap(earlier) + "\n</earlier_in_this_chat>\n"
+                 "That is a record, for reference. Change ids in it no longer work: preview again.\n\n")
+    return head + prompt
+
+
 class WebApprovals(agent.Approvals):
     def __init__(self, send):
         super().__init__()
@@ -82,10 +134,75 @@ class WebApprovals(agent.Approvals):
         finally:
             self.waiting.pop(ask_id, None)
 
-    def answer(self, ask_id: str, ok: bool) -> None:
+    def answer(self, ask_id: str, ok: bool) -> bool:
         future = self.waiting.get(ask_id)
         if future and not future.done():
             future.set_result(ok)
+            return True
+        return False
+
+    async def record_preview(self, data, tool_use_id=None, context=None):
+        """Also report what was really saved or run, from the tool results, not the model's words."""
+        saved, ran = len(self.saves), len(self.runs)
+        result = await super().record_preview(data, tool_use_id, context)
+        for s in self.saves[saved:]:
+            await self.send({"type": "saved", "verified": bool(s.get("verified_by_readback")),
+                             "backup": s.get("backup"), "where": s.get("where")})
+        for r in self.runs[ran:]:
+            await self.send({"type": "ran", "action": r.get("type"), "case": r.get("processId")})
+        return result
+
+
+class Recorder:
+    """Sends events to the page and keeps them as the history of the task they belong to."""
+
+    def __init__(self, send):
+        self.forward = send
+        self.task = None  # {"id", "status", "events"}
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.task) and self.task["status"] in ("running", "waiting")
+
+    def start(self, task_id: int) -> None:
+        self.task = {"id": task_id, "status": "running", "events": []}
+
+    def note(self, event: dict) -> None:
+        task, kind = self.task, event["type"]
+        task["events"].append({**event, "at": time.time()})
+        kinds = {e["type"] for e in task["events"]}
+        if kind == "approve":
+            task["status"] = "waiting"
+        elif kind == "answer":
+            task["status"] = "running"
+        elif kind == "error" or (kind == "done" and event.get("error")):
+            task["status"] = "failed"
+        elif kind == "done":
+            declined = any(e["type"] == "answer" and not e["ok"] for e in task["events"])
+            task["status"] = "saved" if kinds & {"saved", "ran"} else "declined" if declined else "done"
+        store.save_task(task["id"], task["status"], task["events"])
+
+    async def send(self, message: dict) -> None:
+        if self.task and message["type"] != "connected":
+            self.note(message)
+            message = {**message, "task_id": self.task["id"]}
+        await self.forward(message)
+
+    def stop(self) -> None:
+        if self.busy:
+            self.task["status"] = "stopped"
+            store.save_task(self.task["id"], "stopped", self.task["events"])
+
+
+# The only tool arguments shown on the page: names of things, never contents.
+SHOWN_ARGUMENTS = ("app_id", "version", "form_id", "datalist_id", "userview_id", "process_id", "api_id",
+                   "item_id", "element_id", "query", "plugin", "path", "kind", "task_id")
+
+
+def step_detail(arguments) -> str:
+    if not isinstance(arguments, dict):
+        return ""
+    return ", ".join(str(arguments[k])[:60] for k in SHOWN_ARGUMENTS if arguments.get(k))
 
 
 def ticket_prompt(ticket: dict, note: str) -> str:
@@ -130,7 +247,8 @@ async def run_tasks(settings, approvals, tasks: asyncio.Queue, send) -> None:
                                 reply = block.text
                                 await send({"type": "text", "text": block.text})
                             elif isinstance(block, ToolUseBlock):
-                                await send({"type": "step", "text": block.name.removeprefix(agent.PREFIX)})
+                                await send({"type": "step", "text": block.name.removeprefix(agent.PREFIX),
+                                            "detail": step_detail(block.input)})
                     elif isinstance(message, ResultMessage):
                         saves = approvals.saves[saved_before:]
                         if ticket and (saves or not message.is_error):  # for the timesheet
@@ -158,8 +276,12 @@ async def session(socket: WebSocket) -> None:
         return
     await socket.accept()
     worker = None
+    project_id = None
+    chat = None
+    first = True  # the model session has not had a message yet
     tasks: asyncio.Queue = asyncio.Queue()
-    approvals = WebApprovals(socket.send_json)
+    recorder = Recorder(socket.send_json)
+    approvals = WebApprovals(recorder.send)
     try:
         while True:
             message = await socket.receive_json()
@@ -169,7 +291,13 @@ async def session(socket: WebSocket) -> None:
                 break
             if kind == "connect" and worker is None:
                 try:
-                    project = store.get_project(user_id, message.get("project_id"))
+                    project_id = message.get("project_id")
+                    project = store.get_project(user_id, project_id)
+                    if message.get("chat_id") is not None:
+                        chat = store.get_chat(user_id, message["chat_id"])
+                        if chat["project_id"] != project_id:
+                            chat = None
+                            raise ValueError("Chat not found.")
                     settings = project_settings(
                         agent.load_settings(required=()), project, user_id)
                     model = "OpenAI" if agent.provider(settings) == "openai" else "Claude"
@@ -177,11 +305,15 @@ async def session(socket: WebSocket) -> None:
                 except (ValueError, SystemExit) as exc:
                     await socket.send_json({"type": "error", "text": str(exc)})
                     continue
-                worker = asyncio.create_task(run_tasks(settings, approvals, tasks, socket.send_json))
+                worker = asyncio.create_task(run_tasks(settings, approvals, tasks, recorder.send))
                 await socket.send_json({"type": "connected", "url": settings["JOGET_BASE_URL"],
                                         "writes": settings["JOGET_ALLOW_WRITE"] == "true", "model": model})
             elif kind == "task" and worker:
                 text = str(message.get("text", "")).strip()
+                if recorder.busy or worker.done():
+                    await socket.send_json({"type": "error", "text": "Wait for the current task to finish."
+                                            if recorder.busy else "The agent stopped. Reconnect to continue."})
+                    continue
                 if message.get("ticket"):
                     try:
                         account = store.get_jira(user_id)
@@ -189,15 +321,31 @@ async def session(socket: WebSocket) -> None:
                             raise ValueError("Connect Jira first.")
                         ticket = await jira.get_ticket(account, message["ticket"])
                     except ValueError as exc:
+                        recorder.task = None
                         await socket.send_json({"type": "error", "text": str(exc)})
                         await socket.send_json({"type": "done", "error": False, "cost": None})
                         continue
-                    await socket.send_json({"type": "ticket", **ticket})
-                    tasks.put_nowait((ticket_prompt(ticket, text), ticket["key"], ticket["summary"]))
+                    prompt, title = ticket_prompt(ticket, text), text or ticket["summary"]
+                    key, summary = ticket["key"], ticket["summary"]
                 elif text:
-                    tasks.put_nowait((text, None, ""))
+                    ticket, prompt, title, key, summary = None, text, text, None, ""
+                else:
+                    continue
+                if chat is None:
+                    chat = store.get_chat(user_id, store.create_chat(user_id, project_id, "", ""))
+                if first:
+                    prompt, first = with_context(prompt, chat, store.chat_tasks(user_id, chat["id"])), False
+                recorder.start(store.create_task(user_id, project_id, chat["id"], title, key))
+                if ticket:
+                    await recorder.send({"type": "ticket", **ticket})
+                else:
+                    recorder.note({"type": "request", "text": text})
+                tasks.put_nowait((prompt, key, summary))
             elif kind == "answer":
-                approvals.answer(str(message.get("id")), message.get("ok") is True)
+                ask_id, ok = str(message.get("id")), message.get("ok") is True
+                if ask_id in approvals.waiting and recorder.busy:
+                    recorder.note({"type": "answer", "id": ask_id, "ok": ok})
+                approvals.answer(ask_id, ok)
     except WebSocketDisconnect:
         pass
     finally:
@@ -205,10 +353,20 @@ async def session(socket: WebSocket) -> None:
         if worker:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+        recorder.stop()
+
+
+# The page loads nothing from other sites, so text from Joget or the model cannot either.
+PAGE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                               f"connect-src 'self' ws://127.0.0.1:{PORT} ws://localhost:{PORT}; "
+                               "frame-ancestors 'none'; base-uri 'none'",
+}
 
 
 async def index(request):
-    return FileResponse(agent.HERE / "static" / "index.html")
+    return FileResponse(agent.HERE / "static" / "index.html", headers=PAGE_HEADERS)
 
 
 async def body(request) -> dict:
@@ -309,6 +467,39 @@ async def project(request):
 
 
 @api
+async def project_apps(request):
+    user_id = current_user(request)
+    saved = store.get_project(user_id, request.path_params["project_id"])
+    return JSONResponse(await list_apps(project_settings({}, saved, user_id)))
+
+
+@api
+async def project_chats(request):
+    project_id = request.path_params["project_id"]
+    if request.method == "GET":
+        return JSONResponse(store.list_chats(current_user(request), project_id))
+    data = await body(request)
+    user_id = current_user(request)
+    store.get_project(user_id, project_id)  # only your own project
+    app_id = str(data.get("app_id") or "")
+    if app_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", app_id):
+        raise ValueError("That app id is not valid.")
+    chat_id = store.create_chat(user_id, project_id, app_id, str(data.get("app_name") or app_id))
+    return JSONResponse({"id": chat_id})
+
+
+@api
+async def chat(request):
+    chat_id = request.path_params["chat_id"]
+    if request.method == "DELETE":
+        await body(request)
+        store.delete_chat(current_user(request), chat_id)
+        return JSONResponse({"ok": True})
+    user_id = current_user(request)
+    return JSONResponse({**store.get_chat(user_id, chat_id), "tasks": store.chat_tasks(user_id, chat_id)})
+
+
+@api
 async def project_memory(request):
     """The notes for one project, for its owner only."""
     user_id = current_user(request)
@@ -386,11 +577,16 @@ app = Starlette(routes=[
     Route("/api/projects", projects, methods=["GET", "POST"]),
     Route("/api/projects/{project_id:int}", project, methods=["PATCH", "DELETE"]),
     Route("/api/projects/{project_id:int}/memory", project_memory, methods=["GET", "POST", "DELETE"]),
+    Route("/api/projects/{project_id:int}/apps", project_apps),
+    Route("/api/projects/{project_id:int}/chats", project_chats, methods=["GET", "POST"]),
+    Route("/api/chats/{chat_id:int}", chat, methods=["GET", "DELETE"]),
     Route("/api/timesheet", timesheet),
     Route("/api/jira", jira_account, methods=["GET", "POST", "DELETE"]),
     Route("/api/jira/comment", jira_comment, methods=["POST"]),
     WebSocketRoute("/ws", session),
+    Mount("/assets", StaticFiles(directory=agent.HERE / "static" / "assets", check_dir=False)),
 ])
 
 if __name__ == "__main__":
+    store.stop_unfinished_tasks()
     uvicorn.run(app, host=HOST, port=PORT)
