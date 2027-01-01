@@ -24,6 +24,10 @@ import copy
 import difflib
 import html
 import json
+import hashlib
+import tempfile
+import subprocess
+import shutil
 import os
 import re
 import time
@@ -57,6 +61,7 @@ if PROJECT_ID and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", PROJECT_ID):
     raise SystemExit("JOGET_PROJECT_ID may only use letters, numbers, _ and - (max 64).")
 _BACKUP_ROOT = Path(os.environ.get("JOGET_BACKUP_DIR", str(Path.home() / ".joget-mcp" / "backups")))
 ALLOW_RUN = os.environ.get("JOGET_ALLOW_RUN", "false").lower() == "true"
+ALLOW_DEPLOY = os.environ.get("JOGET_ALLOW_DEPLOY", "false").lower() == "true"
 BACKUP_DIR = _BACKUP_ROOT / "_projects" / PROJECT_ID if PROJECT_ID else _BACKUP_ROOT
 PENDING_TTL_SECONDS = 30 * 60
 
@@ -91,6 +96,11 @@ PATHS = {
     "process_page": "web/console/app/{app_id}/{version}/process/builder",
     # Mapping changes only (see _post_process_save). Not yet tried live.
     "process_save": "web/console/app/{app_id}/{version}/process/builder/save",
+    # API Builder (marketplace plugin), from Joget's CustomBuilderWebController.
+    "apis": "web/json/console/app/{app_id}/{version}/cbuilder/api/list",
+    "api_json": "web/json/console/app/{app_id}/{version}/cbuilder/api/json/{item_id}",
+    "api_page": "web/console/app/{app_id}/{version}/cbuilder/api/design/{item_id}",
+    "api_save": "web/console/app/{app_id}/{version}/cbuilder/api/save/{item_id}",
 }
 
 FORM_CLASS = "org.joget.apps.form.model.Form"
@@ -261,6 +271,7 @@ def joget_server_info() -> str:
             "verify_tls": VERIFY_TLS,
             "mode": "read-write (forms, datalists, userviews)" if ALLOW_WRITE else "read-only",
             "case_actions": "on" if ALLOW_RUN else "off",
+            "plugin_deploy": "on" if ALLOW_DEPLOY else "off",
             "backup_dir": str(BACKUP_DIR),
             "pending_changes": len(_pending),
         },
@@ -635,7 +646,87 @@ _CHECKS = {"form": _check_form, "datalist": _check_datalist, "userview": _check_
 def _load(kind: str, app_id: str, version: str, item_id: str) -> dict:
     if kind in ("process", "flow"):
         return _load_process(app_id, version)
+    if kind == "api":
+        return _load_api(app_id, version, item_id)
     return _load_definition(f"{kind}_page", app_id, version, item_id)
+
+
+def _check_version(app_id: str, version: str) -> None:
+    """Joget's API list answers for every app when the version does not exist."""
+    _check_name(app_id)
+    _check_name(version)
+    versions = [str(v.get("version")) for v in _all_items(_fmt("versions", app_id=app_id))]
+    if version not in versions:
+        raise RuntimeError(f"{app_id} has no version {version}. Versions: {', '.join(versions[:20])}")
+
+
+def _load_api(app_id: str, version: str, api_id: str) -> dict:
+    _check_version(app_id, version)
+    _check_name(api_id)
+    try:
+        defn = _request(_fmt("api_json", app_id=app_id, version=version, item_id=api_id)).json()
+    except ValueError:
+        raise RuntimeError("Joget did not return an API definition. Is the API Builder plugin installed?")
+    mask.learn(defn)
+    return defn
+
+
+def _api_elements(defn: dict) -> list[str]:
+    return [str((e.get("properties") or {}).get("id")) + " (" + str(e.get("className")) + ")"
+            for e in defn.get("elements") or []]
+
+
+def _check_api(new: dict, item_id: str, base: dict) -> list[str]:
+    # an API with nothing added yet has no "elements" at all
+    elements = new.get("elements", None if "elements" in base else [])
+    if (new.get("properties") or {}).get("id") != item_id:
+        raise RuntimeError("properties.id must stay the API's id.")
+    if not isinstance(elements, list) or not all(
+            isinstance(e, dict) and isinstance(e.get("className"), str) and isinstance(e.get("properties"), dict)
+            for e in elements):
+        raise RuntimeError("elements must be a list of objects with className and properties.")
+    warnings = ["this changes what other systems can call as soon as it is saved. "
+                "API keys and access settings are not changed here."]
+    removed = set(_api_elements(base)) - set(_api_elements(new))
+    if removed:
+        warnings.append(f"removes: {', '.join(sorted(removed))}")
+    return warnings
+
+
+_CHECKS["api"] = _check_api
+
+
+@tool
+def list_apis(app_id: str, version: str) -> str:
+    """List the API Builder APIs of one app version."""
+    _check_version(app_id, version)
+    items = _all_items(_fmt("apis", app_id=app_id, version=version))
+    return json.dumps([{"id": i.get("id"), "name": i.get("name")} for i in items], indent=2)
+
+
+@tool
+def get_api_definition(app_id: str, version: str, api_id: str) -> str:
+    """Read an API Builder definition: properties (id, name, description) and elements, each
+    with a className and properties such as ENABLED_PATHS (which operations are on)."""
+    return json.dumps(_load_api(app_id, version, api_id), indent=2)
+
+
+@tool
+def preview_replace_api(app_id: str, version: str, api_id: str, definition: str) -> str:
+    """Preview replacing an API Builder definition with the given JSON (the whole definition).
+    Read it first with get_api_definition. To add an element, copy the shape of one from an
+    existing API in Joget rather than guessing class names. Writes nothing."""
+    try:
+        new = json.loads(definition)
+    except ValueError as exc:
+        raise RuntimeError(f"definition is not valid JSON: {exc}")
+    if not isinstance(new, dict):
+        raise RuntimeError("definition must be a JSON object.")
+    base = _load_api(app_id, version, api_id)
+    if _canon(base) == _canon(new):
+        raise RuntimeError("That makes no change.")
+    return _register_change(app_id, version, api_id, base, new, f"edit API {api_id}", kind="api")
+
 
 
 
@@ -1465,8 +1556,8 @@ _CREATE = {
     "form": "web/console/app/{app_id}/{version}/form/submit",
     "datalist": "web/console/app/{app_id}/{version}/datalist/submit/create",
     "userview": "web/console/app/{app_id}/{version}/userview/submit/create",
-}
-_ID_LIMITS = {"app": 20, "form": 50, "datalist": 50, "userview": 50}
+           "api": "web/console/app/{app_id}/{version}/cbuilder/api/submit"}
+_ID_LIMITS = {"app": 20, "form": 50, "datalist": 50, "userview": 50, "api": 40}
 
 
 def _ids(path: str) -> set[str]:
@@ -1475,7 +1566,7 @@ def _ids(path: str) -> set[str]:
 
 def _exists(kind: str, app_id: str, version: str, item_id: str) -> bool:
     path = PATHS["apps"] if kind == "app" else _fmt(f"{kind}s", app_id=app_id, version=version)
-    return item_id.lower() in _ids(path)
+    return (("api-" if kind == "api" else "") + item_id).lower() in _ids(path)
 
 
 def _register_local(app_id: str, version: str, item_id: str, kind: str, note: str,
@@ -1492,13 +1583,16 @@ def preview_create(kind: str, item_id: str, name: str, app_id: str = "", version
                    table_name: str = "") -> str:
     """Preview creating a new app, form, datalist or userview (kind). For an app, item_id is
     the new app id. Others need app_id and version; a form also needs table_name (letters,
-    numbers, _ ; max 20). The new item is Joget's empty default: add fields, columns or
+    numbers, _ ; max 20). kind api makes an empty API Builder API (Joget puts API- before the
+    id). The new item is Joget's empty default: add fields, columns or
     menus afterwards with the other preview tools. Writes nothing."""
     if kind not in _CREATE:
-        raise RuntimeError("kind must be app, form, datalist or userview.")
+        raise RuntimeError("kind must be app, form, datalist, userview or api.")
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", item_id) or len(item_id) > _ID_LIMITS[kind]:
         raise RuntimeError(f"The {kind} id must start with a letter, use letters, numbers and _, "
                            f"and be at most {_ID_LIMITS[kind]} characters.")
+    if kind == "api":
+        _check_version(app_id, version)
     name = " ".join(name.split())
     if not name or len(name) > 100:
         raise RuntimeError("Give a name of up to 100 characters.")
@@ -1512,6 +1606,8 @@ def preview_create(kind: str, item_id: str, name: str, app_id: str = "", version
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,19}", table_name):
             raise RuntimeError("A form needs a table_name: letters, numbers and _, at most 20 characters.")
         values["tableName"] = table_name
+    if kind == "api":
+        values["description"] = ""
     if _exists(kind, app_id, version, item_id):
         raise RuntimeError(f"A {kind} with id '{item_id}' already exists.")
     lines = [f"target: {app_id} v{version} / new {kind} {item_id}",
@@ -1538,7 +1634,7 @@ def _apply_create(ch: dict) -> tuple[bool, str]:
     if not _exists(kind, app_id, version, item_id):
         raise RuntimeError(f"Joget answered HTTP {r.status_code} but the {kind} is not there. "
                            "Check the id rules and that your account may create it.")
-    return True, f"{kind} {item_id}"
+    return True, f"{kind} {'API-' if kind == 'api' else ''}{item_id}"
 
 
 # ---- plugin source code -------------------------------------------------------
@@ -1603,6 +1699,107 @@ def _apply_plugin(ch: dict) -> tuple[bool, str]:
     return target.read_text(encoding="utf-8") == ch["content"], str(target)
 
 
+# ---- build and install a plugin -----------------------------------------------
+
+def _plugin_sources(plugin: str) -> dict[str, bytes]:
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,59}", plugin):
+        raise RuntimeError("plugin must be a simple folder name.")
+    root = PLUGIN_DIR / plugin
+    if not (root / "pom.xml").is_file():
+        raise RuntimeError(f"No pom.xml in {root}. Write the plugin files first.")
+    files = {}
+    for f in sorted(root.rglob("*")):
+        rel = f.relative_to(root)
+        if rel.parts[0] in ("target", ".git") or f.name == ".DS_Store":
+            continue
+        if f.is_symlink():
+            raise RuntimeError(f"{rel} is a link. Plugin folders may not contain links.")
+        if f.is_file():
+            files[rel.as_posix()] = f.read_bytes()
+    if len(files) > 500 or sum(map(len, files.values())) > 20_000_000:
+        raise RuntimeError("That plugin folder is too large.")
+    return files
+
+
+def _digest(files: dict[str, bytes]) -> str:
+    h = hashlib.sha256()
+    for name, data in files.items():
+        h.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+    return h.hexdigest()
+
+
+def _check_deploy() -> str:
+    if not ALLOW_DEPLOY:
+        raise RuntimeError("Plugin deployment is turned off (JOGET_ALLOW_DEPLOY).")
+    mvn = shutil.which("mvn")
+    if not mvn:
+        raise RuntimeError("Maven is not installed on this computer (the mvn command). Install Java "
+                           "and Maven to build plugins, for example: brew install maven")
+    return mvn
+
+
+@tool
+def preview_deploy_plugin(plugin: str) -> str:
+    """Preview building a plugin written with preview_plugin_file and installing it on the Joget
+    server. Shows the file list and pom.xml. Builds and uploads nothing until apply_change."""
+    _check_deploy()
+    files = _plugin_sources(plugin)
+    pom = files["pom.xml"].decode("utf-8", "replace")
+    if len(pom) > 20_000:
+        raise RuntimeError("pom.xml is too long to show in full. Deploy this plugin by hand.")
+    lines = [f"target: plugin-deploy {plugin}", f"server: {BASE_URL}", f"folder: {PLUGIN_DIR / plugin}",
+             "WARNING: building runs what pom.xml says on this computer.",
+             "WARNING: the plugin runs with full access to this Joget server and affects every app on it. "
+             "An installed jar with the same name is replaced, with no backup. Use a test server."]
+    listing = "Files:\n" + "\n".join(f"  {n}" for n in files) + "\n\npom.xml:\n" + pom
+    return _register_local("plugin", "1", plugin, "deploy", f"build and install plugin {plugin}",
+                           lines, listing, digest=_digest(files))
+
+
+def _build(files: dict[str, bytes], mvn: str, folder: Path) -> Path:
+    for name, data in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(data)
+    # The build gets none of this project's passwords or keys.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("JOGET_") and not re.search(r"(?i)key|token|secret|passw", k)}
+    try:
+        run = subprocess.run([mvn, "-B", "-q", "-DskipTests", "package"], cwd=folder, env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("The build took more than 10 minutes. Nothing was uploaded.")
+    if run.returncode:
+        raise RuntimeError("The build failed, nothing was uploaded:\n" + (run.stdout + run.stderr)[-4000:])
+    jars = [j for j in (folder / "target").glob("*.jar")
+            if not j.name.startswith("original-") and not j.name.endswith(("-sources.jar", "-javadoc.jar"))]
+    if len(jars) != 1:
+        raise RuntimeError(f"Expected one jar in target/, found {len(jars)}. Nothing was uploaded.")
+    return jars[0]
+
+
+def _apply_deploy(ch: dict) -> tuple[bool, str]:
+    mvn = _check_deploy()
+    files = _plugin_sources(ch["item_id"])
+    if _digest(files) != ch["digest"]:
+        raise RuntimeError("The plugin files changed after the preview. Nothing was built. Run the preview again.")
+    parts = urlsplit(BASE_URL)
+    page = f"{BASE_URL}/web/console/setting/plugin/upload"
+    headers = {"Origin": f"{parts.scheme}://{parts.netloc}", "Referer": page}
+    with tempfile.TemporaryDirectory() as tmp:
+        jar = _build(files, mvn, Path(tmp))
+        with httpx.Client(auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=180,
+                          follow_redirects=False) as client:
+            r = _send(client, f"{page}/submit", page, headers,
+                      files={"pluginFile": (jar.name, jar.read_bytes(), "application/java-archive")})
+        name = jar.name
+    # Joget redirects to the plugin list on success and shows the form again on failure.
+    where = r.headers.get("location", "")
+    if not (300 <= r.status_code < 400 and "/console/setting/plugin" in where):
+        raise RuntimeError(f"Joget did not install {name} (HTTP {r.status_code}). Your account may lack "
+                           "admin rights, the server may block uploads, or the jar is not a valid plugin.")
+    return True, name
+
+
 @tool
 def apply_change(change_id: str, summary: str = "") -> str:
     """Apply a previewed change (form, datalist or userview). Only call this after the user has seen
@@ -1618,8 +1815,8 @@ def apply_change(change_id: str, summary: str = "") -> str:
         del _pending[change_id]
         raise RuntimeError("This change expired. Run the preview again.")
     kind, app_id, version, item_id = ch["kind"], ch["app_id"], ch["version"], ch["item_id"]
-    if kind == "create" or kind == "plugin":
-        verified, where = (_apply_create if kind == "create" else _apply_plugin)(ch)
+    if kind in ("create", "plugin", "deploy"):
+        verified, where = {"create": _apply_create, "plugin": _apply_plugin, "deploy": _apply_deploy}[kind](ch)
         _audit({"action": f"save_{kind}", "app": app_id, "version": version, "item": item_id,
                 "change": mask.hide(ch["note"]), "summary": " ".join(str(summary).split())[:200],
                 "verified": verified})
@@ -1687,7 +1884,7 @@ def list_backups(app_id: str = "", item_id: str = "") -> str:
     for f in files:
         if app_id and f.parent.name != app_id:
             continue
-        prefixes = tuple(f"{p}{item_id}__" for p in ("", "datalist.", "userview.", "process.", "flow."))
+        prefixes = tuple(f"{p}{item_id}__" for p in ("", "datalist.", "userview.", "process.", "flow.", "api."))
         if item_id and not f.name.startswith(prefixes):
             continue
         out.append(str(f.relative_to(BACKUP_DIR)))
@@ -1707,7 +1904,7 @@ def preview_restore_backup(backup_file: str) -> str:
         raise RuntimeError("Unrecognised backup file name.")
     stem = m["stem"]
     kind, item_id = "form", stem
-    for prefix in ("datalist", "userview", "process", "flow"):
+    for prefix in ("datalist", "userview", "process", "flow", "api"):
         if stem.startswith(prefix + "."):
             kind, item_id = prefix, stem[len(prefix) + 1:]
     app_id, version = path.parent.name, m["version"]

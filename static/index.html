@@ -344,6 +344,8 @@ async function home() {
            `Allow saving changes to ${p.name}? Each one still needs your approval.`);
     toggle(switches, p, "allow_run", "Cases", "Approved actions start cases and complete tasks",
            `Allow starting cases and completing tasks in ${p.name}? These cannot be undone. Each still needs your approval.`);
+    toggle(switches, p, "allow_deploy", "Plugins", "Approved plugins are built and installed on the server (needs Saving)",
+           `Allow installing plugins on ${p.name}? A plugin affects the whole Joget server. Use a test server. Each still needs your approval.`);
     add("link", "Remove project", card, "button").onclick = async () => {
       if (!confirm(`Remove ${p.name}? Your Joget apps are not affected.`)) return;
       try { await api(`/api/projects/${p.id}`, "DELETE", {}); } catch (error) { formError(error); }
@@ -443,7 +445,7 @@ function openProject(p) {
   $("notes").replaceChildren();
   memoryCall();
   $("project-name").textContent = p.name;
-  $("project-mode").textContent = `Saving ${p.allow_write ? "on" : "off (read-only)"}. Cases ${p.allow_run ? "on" : "off"}. Change these on the projects screen.`;
+  $("project-mode").textContent = `Saving ${p.allow_write ? "on" : "off (read-only)"}. Cases ${p.allow_run ? "on" : "off"}. Plugins ${p.allow_deploy ? "on" : "off"}. Change these on the projects screen.`;
   $("ticket").hidden = !jiraOn;
   $("bar-hint").textContent = barHint();
   guide("ready");
@@ -529,6 +531,7 @@ function approval(data) {
   const head = add("", "", card, "header");
   const isFile = /^target: plugin /m.test(data.diff.split("\n\n")[0]);
   add("", isAction ? "Run this in Joget? It cannot be undone."
+        : /^target: plugin-deploy /m.test(data.diff.split("\n\n")[0]) ? "Build this plugin and install it on the Joget server?"
         : isFile ? "Write this file on your computer?" : "Save this change to Joget?", head, "h2");
   const body = add("", "", card);
   // Change previews have a header, a blank line, then the diff. Action previews are all header.

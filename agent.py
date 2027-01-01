@@ -50,7 +50,7 @@ SAFE_TOOLS = [
     "list_backups", "preview_restore_backup",
     "list_running_cases", "list_my_tasks", "get_task", "get_case_variables",
     "preview_start_case", "preview_complete_task",
-    "preview_create", "preview_add_branch", "read_plugin_file", "preview_plugin_file",
+    "preview_create", "list_apis", "get_api_definition", "preview_replace_api", "preview_deploy_plugin", "preview_add_branch", "read_plugin_file", "preview_plugin_file",
 ]
 
 SYSTEM_PROMPT = """You make changes to a Joget DX app using the joget tools.
@@ -74,8 +74,11 @@ process's flow you can only change an existing route condition, rename or insert
 remove a simple step or add a conditional branch; each redeploys the workflow, so do it only when the user asks.
 You can create a new app, form, datalist or userview (preview_create), then add to it with
 the other preview tools. You can write plugin source files (preview_plugin_file) into a
-folder on the user's computer; you cannot build or upload them, so say that a developer
-must review, build and upload, and that it is untested.
+folder on the user's computer. preview_deploy_plugin then apply_change builds one and installs
+it on the Joget server; use it only when the user's own request asks for deployment. Plugin
+code is untested: say so, and that a developer should review it.
+For API Builder use list_apis, get_api_definition and preview_replace_api (preview_create with
+kind api for a new one). API keys and access settings are set by the user in Joget.
 Values like __SECRET_...__ are hidden keys or passwords. Keep them exactly as they are.
 If a task needs publishing changes, say it needs a developer and why. Change as little of a userview as
 possible, and never change permissions or remove menus unless the task asks for it.
@@ -212,6 +215,12 @@ start or complete something, say to turn on Cases on the project page
 (command line: JOGET_ALLOW_RUN=true in .env)."""
 
 
+NO_DEPLOY_PROMPT = """
+Plugin deployment is turned off for this project: you can write plugin files but not deploy
+them. If asked to, say to turn on Plugins on the project page
+(command line: JOGET_ALLOW_DEPLOY=true in .env)."""
+
+
 def build_options(settings: dict[str, str], approvals: Approvals) -> ClaudeAgentOptions:
     joget_env = {k: v for k, v in settings.items() if k.startswith("JOGET_") and k != "JOGET_PASSWORD"}
     # The MCP server config is passed on a command line, which other processes can list.
@@ -221,7 +230,8 @@ def build_options(settings: dict[str, str], approvals: Approvals) -> ClaudeAgent
         model=settings.get("AGENT_MODEL", DEFAULT_MODEL),
         system_prompt=SYSTEM_PROMPT
         + ("" if settings.get("JOGET_ALLOW_WRITE", "").lower() == "true" else READ_ONLY_PROMPT)
-        + ("" if settings.get("JOGET_ALLOW_RUN", "").lower() == "true" else NO_RUN_PROMPT),
+        + ("" if settings.get("JOGET_ALLOW_RUN", "").lower() == "true" else NO_RUN_PROMPT)
+        + ("" if settings.get("JOGET_ALLOW_DEPLOY", "").lower() == "true" else NO_DEPLOY_PROMPT),
         env=secrets,
         mcp_servers={"joget": {"type": "stdio", "command": sys.executable,
                                "args": [str(HERE / "server.py")], "env": joget_env}},

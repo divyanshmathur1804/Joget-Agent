@@ -1,6 +1,6 @@
 # Joget MCP server
 
-Lets an AI assistant read a Joget DX app and make guarded changes to forms, datalists, userviews and processes, create new apps and forms, and write plugin code, through MCP.
+Lets an AI assistant read a Joget DX app and make guarded changes to forms, datalists, userviews and processes, create new apps and forms, edit API Builder APIs, and write and deploy plugins, through MCP.
 
 ## Start (for each developer)
 
@@ -21,8 +21,9 @@ After a `git pull`, just start it the same way.
 | Userviews | `list_userviews`, `get_userview_definition`, `list_userview_menus`, `get_userview_menu` |
 | Processes (mappings) | `get_process_design`, `get_process_part`, `preview_set_process_mapping`, `preview_replace_process_mapping` |
 | Process flow | `preview_set_route_condition`, `preview_rename_step`, `preview_insert_step`, `preview_remove_step`, `preview_add_branch` |
-| New items | `preview_create` (app, form, datalist, userview) |
-| Plugin code | `read_plugin_file`, `preview_plugin_file` |
+| New items | `preview_create` (app, form, datalist, userview, api) |
+| API Builder | `list_apis`, `get_api_definition`, `preview_replace_api` |
+| Plugins | `read_plugin_file`, `preview_plugin_file`, `preview_deploy_plugin` |
 | Cases and tasks | `list_running_cases`, `list_my_tasks`, `get_task`, `get_case_variables`, `preview_start_case`, `preview_complete_task`, `run_case_action` |
 | Explore | `get_definition_part`, `joget_get` |
 | Preview a change | `preview_set_form_property`, `preview_add_form_element`, `preview_replace_form_element`, `preview_replace_form`, `preview_set_datalist_property`, `preview_replace_datalist`, `preview_set_menu_property`, `preview_set_userview_property`, `preview_replace_menu`, `preview_add_menu` |
@@ -46,7 +47,15 @@ Values that look like keys or passwords are replaced with `__SECRET_...__` befor
 
 ## Plugin code
 
-The agent writes Java, XML and similar source files into `~/joget-plugins/<plugin>/` on your machine (change with `JOGET_PLUGIN_DIR`), after you approve the diff. It does not compile, test or upload them. Read the code, build it with Maven and upload the jar yourself: a plugin runs with full access to the Joget server.
+The agent writes Java, XML and similar source files into `~/joget-plugins/<plugin>/` on your machine (change with `JOGET_PLUGIN_DIR`), after you approve the diff. Writing files does not build or upload them, and nothing tests them.
+
+## Plugin deployment
+
+`preview_deploy_plugin` then `apply_change` builds the plugin with Maven and uploads the jar to Joget. It is off by default and needs both the **Saving** and **Plugins** switches (`JOGET_ALLOW_WRITE=true`, `JOGET_ALLOW_DEPLOY=true`), plus Java and Maven on your machine and a Joget admin login. Read the code and `pom.xml` before approving: building runs what `pom.xml` says on your machine, and a plugin has full access to the whole Joget server. A jar with the same name is replaced and no backup is kept, so use a test server. Not yet tried with a real build or server.
+
+## API Builder
+
+Needs the API Builder plugin on the Joget server. The agent lists, reads and changes API definitions, with the usual backup and undo, and creates empty ones. API keys and access settings stay manual. Reading was checked on a live server; saving and creating were not.
 
 ## Several projects
 
