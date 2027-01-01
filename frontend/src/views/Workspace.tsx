@@ -150,6 +150,7 @@ function Welcome({ app, started, pick }: { app: string; started: boolean; pick: 
   const examples = app ? [
     "Explain what this app does: its forms, lists and processes",
     "Rename the field <old label> to <new label> on form <form>",
+    "Create a process <name>: Maker submits, Checker approves or sends it back",
     "Add a branch to process <process> after <step> when <condition>",
     "Explain what the API <api name> exposes",
   ] : [

@@ -644,7 +644,7 @@ _CHECKS = {"form": _check_form, "datalist": _check_datalist, "userview": _check_
 
 
 def _load(kind: str, app_id: str, version: str, item_id: str) -> dict:
-    if kind in ("process", "flow"):
+    if kind in ("process", "flow", "newprocess"):
         return _load_process(app_id, version)
     if kind == "api":
         return _load_api(app_id, version, item_id)
@@ -1455,6 +1455,251 @@ def preview_remove_step(app_id: str, version: str, process_id: str, activity_id:
                             f"{process_id}: REMOVE step {activity_id}; cases waiting at it may get stuck", kind="flow")
 
 
+# ---- new processes -------------------------------------------------------------
+
+_ASSIGNEES = ("group", "user", "requester")
+
+
+def _items(holder: dict, group: str, item: str) -> list:
+    """The list under holder[group][item], made into a list that can be appended to."""
+    node = holder.get(group) if isinstance(holder.get(group), dict) else {}
+    node[item] = _as_list(node.get(item))
+    holder[group] = node
+    return node[item]
+
+
+def _tag(name: str, value: str) -> dict:
+    return {"-Name": name, "-Value": value}
+
+
+def _check_new_process(new: Any, item_id: str, base: dict) -> list[str]:
+    old, now = _flow(base), _flow(new)
+    if item_id not in now or item_id in old or any(now.get(k) != v for k, v in old.items()):
+        raise RuntimeError("Creating a process must add it and leave the other processes as they are.")
+    return [
+        "this REDEPLOYS the workflow of this app version as a new process version.",
+        "cases already running may be moved to the new version. Check this with the process owner.",
+    ]
+
+
+_CHECKS["newprocess"] = _check_new_process
+
+
+def _read_steps(steps_json: str) -> list[dict]:
+    try:
+        steps = json.loads(steps_json)
+    except ValueError as exc:
+        raise RuntimeError(f"steps_json is not valid JSON: {exc}")
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 30 or not all(isinstance(s, dict) for s in steps):
+        raise RuntimeError("steps_json must be a list of 1 to 30 step objects.")
+    out, seen = [], {"end", "runprocess"}
+    for step in steps:
+        step_id, name = str(step.get("id", "")), " ".join(str(step.get("name", "")).split())
+        role = " ".join(str(step.get("role", "")).split())
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}", step_id) or step_id.lower() in seen:
+            raise RuntimeError(f"Step id '{step_id}' is missing, repeated, reserved or has odd characters.")
+        if not name or not role:
+            raise RuntimeError(f"Step '{step_id}' needs a name and a role.")
+        seen.add(step_id.lower())
+        routes = step.get("routes") or []
+        if not isinstance(routes, list) or not all(isinstance(r, dict) for r in routes):
+            raise RuntimeError(f"routes of '{step_id}' must be a list of objects.")
+        out.append({"id": step_id, "name": name, "role": role, "form": str(step.get("form_id", "")),
+                    "routes": [{"to": str(r.get("to", "")), "when": str(r.get("when", "")).strip()} for r in routes]})
+    return out
+
+
+@tool
+def preview_create_process(app_id: str, version: str, process_id: str, name: str, steps_json: str,
+                           assignees_json: str = "{}", start_form_id: str = "", start_group: str = "",
+                           variables: str = "") -> str:
+    """Preview creating a whole new process with human steps. Writes nothing.
+    steps_json: ordered list, each {"id","name","role","form_id"(optional),"routes"(optional)}.
+    The first step follows the start. Without routes a step goes to the next one and the last
+    ends the process. routes: [{"to": "<step id or end>", "when": "status === 'Approved'"}];
+    at most one route may omit "when" and is taken when no other matches.
+    assignees_json: {"<role>": {"type": "group"|"user"|"requester", "value": "<group id, user name,
+    or for requester the step id or runProcess>"}}. Ask the user for group ids; do not invent them.
+    start_form_id: form that starts a case. start_group: group allowed to start it.
+    variables: extra workflow variables, comma separated ("status" is always added)."""
+    _check_name(app_id)
+    _check_name(version)
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}", process_id):
+        raise RuntimeError("process_id must start with a letter, use letters, numbers and _, at most 40.")
+    name = " ".join(name.split())
+    if not name or len(name) > 100:
+        raise RuntimeError("Give a name of up to 100 characters.")
+    steps = _read_steps(steps_json)
+    try:
+        assignees = json.loads(assignees_json or "{}")
+        assert isinstance(assignees, dict)
+    except (ValueError, AssertionError):
+        raise RuntimeError("assignees_json must be a JSON object keyed by role.")
+    extra = [v.strip() for v in variables.split(",") if v.strip()]
+    if not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", v) for v in extra):
+        raise RuntimeError("variables must be simple names separated by commas.")
+    variables_all = list(dict.fromkeys(["status", *extra]))
+
+    base = _load_process(app_id, version)
+    new = copy.deepcopy(base)
+    package = (new.get("xpdl") or {}).get("Package")
+    if not isinstance(package, dict):
+        raise RuntimeError("This app has no process package yet. Open its process builder in Joget once and save.")
+    processes = _items(package, "WorkflowProcesses", "WorkflowProcess")
+    if any(str(_attr(p, "Id")).lower() == process_id.lower() for p in processes):
+        raise RuntimeError(f"Process '{process_id}' already exists.")
+
+    ids = {s["id"] for s in steps}
+    roles = list(dict.fromkeys(s["role"] for s in steps))
+    unknown = [r for r in assignees if r not in roles]
+    if unknown:
+        raise RuntimeError(f"assignees_json names roles no step uses: {', '.join(unknown)}")
+    participants = _items(package, "Participants", "Participant")
+    taken = {str(_attr(p, "Id")) for p in participants}
+    lane = {}
+    for number, role in enumerate(roles, 1):
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", role).strip("_") or f"role{number}"
+        pid = f"{process_id}_{slug}"
+        while pid in taken:
+            pid += "_1"
+        taken.add(pid)
+        lane[role] = pid
+        participants.append({"-Name": role, "-Id": pid, "ParticipantType": {"-Type": "ROLE"}})
+
+    # Routes. "end" from a choice needs an empty step to finish on.
+    routes, ends_at_choice = [], False
+    for index, step in enumerate(steps):
+        chosen = step["routes"] or ([{"to": steps[index + 1]["id"], "when": ""}] if index + 1 < len(steps) else [])
+        if sum(not r["when"] for r in chosen) > 1:
+            raise RuntimeError(f"Only one route from '{step['id']}' may be without a condition.")
+        if len({r["to"] for r in chosen}) != len(chosen):
+            raise RuntimeError(f"'{step['id']}' has two routes to the same step.")
+        for route in chosen:
+            if route["to"] != "end" and route["to"] not in ids:
+                raise RuntimeError(f"'{step['id']}' routes to an unknown step '{route['to']}'.")
+            if route["to"] == step["id"]:
+                raise RuntimeError(f"'{step['id']}' cannot route straight back to itself.")
+        if [r["to"] for r in chosen] == ["end"] and not chosen[0]["when"]:
+            chosen = []  # a step with no way out ends the process
+        ends_at_choice = ends_at_choice or any(r["to"] == "end" for r in chosen)
+        step["out"] = sorted(chosen, key=lambda r: not r["when"])  # the "otherwise" route last
+    end_id = "route_end"
+    while end_id in ids:
+        end_id += "_1"
+
+    transitions, incoming, outgoing = [], {}, {}
+    for step in steps:
+        for route in step["out"]:
+            target = end_id if route["to"] == "end" else route["to"]
+            item = {"-Id": f"transition{len(transitions) + 1}", "-From": step["id"], "-To": target}
+            if route["when"]:
+                item["Condition"] = {"-Type": "CONDITION", "#text": route["when"]}
+            elif len(step["out"]) > 1:
+                item["Condition"] = {"-Type": "OTHERWISE"}
+            transitions.append(item)
+            incoming.setdefault(target, []).append(item["-Id"])
+            outgoing.setdefault(step["id"], []).append(item)
+
+    reached, queue = set(), [steps[0]["id"]]
+    while queue:
+        current = queue.pop()
+        if current not in reached:
+            reached.add(current)
+            queue += [t["-To"] for t in outgoing.get(current, [])]
+    if ids - reached:
+        raise RuntimeError(f"These steps can never be reached: {', '.join(sorted(ids - reached))}")
+    if all(t["-From"] in ids for t in transitions) and all(s["id"] in outgoing for s in steps) and not ends_at_choice:
+        raise RuntimeError("The process can never end: give one step a route to end.")
+
+    def activity(step_id, title, role, column, human=True):
+        node = {"-Id": step_id, "-Name": title}
+        node["Implementation" if human else "Route"] = {"No": {}} if human else {}
+        node["Performer"] = lane[role]
+        restriction = {}
+        if len(incoming.get(step_id, [])) > 1:
+            restriction["Join"] = {"-Type": "XOR"}
+        if len(outgoing.get(step_id, [])) > 1:
+            restriction["Split"] = {"-Type": "XOR", "TransitionRefs": {
+                "TransitionRef": [{"-Id": t["-Id"]} for t in outgoing[step_id]]}}
+        if restriction:
+            node["TransitionRestrictions"] = {"TransitionRestriction": restriction}
+        node["ExtendedAttributes"] = {"ExtendedAttribute": [
+            _tag("JaWE_GRAPH_PARTICIPANT_ID", lane[role]), _tag("JaWE_GRAPH_OFFSET", f"{160 + column * 180},40")]}
+        return node
+
+    activities = [activity(s["id"], s["name"], s["role"], i) for i, s in enumerate(steps)]
+    if ends_at_choice:
+        activities.append(activity(end_id, "", steps[-1]["role"], len(steps), human=False))
+
+    marks = [_tag("JaWE_GRAPH_WORKFLOW_PARTICIPANT_ORDER", ";".join(lane.values())),
+             _tag("JaWE_GRAPH_START_OF_WORKFLOW",
+                  f"JaWE_GRAPH_PARTICIPANT_ID={lane[steps[0]['role']]},CONNECTING_ACTIVITY_ID={steps[0]['id']},"
+                  "X_OFFSET=60,Y_OFFSET=40,JaWE_GRAPH_TRANSITION_STYLE=NO_ROUTING_ORTHOGONAL,TYPE=START_DEFAULT")]
+    for node in activities:
+        if node["-Id"] not in outgoing:
+            lane_id = node["Performer"]
+            if "Route" in node:
+                node.pop("Performer")
+            x = next(t["-Value"] for t in _extended(node) if t["-Name"] == "JaWE_GRAPH_OFFSET").split(",")[0]
+            marks.append(_tag("JaWE_GRAPH_END_OF_WORKFLOW",
+                              f"JaWE_GRAPH_PARTICIPANT_ID={lane_id},CONNECTING_ACTIVITY_ID={node['-Id']},"
+                              f"X_OFFSET={int(x) + 150},Y_OFFSET=40,"
+                              "JaWE_GRAPH_TRANSITION_STYLE=NO_ROUTING_ORTHOGONAL,TYPE=END_DEFAULT"))
+    processes.append({
+        "-Id": process_id, "-Name": name, "ProcessHeader": {"-DurationUnit": "h"},
+        "DataFields": {"DataField": [{"-Id": v, "-IsArray": "FALSE",
+                                      "DataType": {"BasicType": {"-Type": "STRING"}}} for v in variables_all]},
+        "Activities": {"Activity": activities}, "Transitions": {"Transition": transitions},
+        "ExtendedAttributes": {"ExtendedAttribute": marks},
+    })
+
+    wanted_forms = [f for f in [start_form_id, *(s["form"] for s in steps)] if f]
+    if wanted_forms:
+        have = {f.get("id") for f in _all_items(_fmt("forms", app_id=app_id, version=version))}
+        missing = sorted(set(wanted_forms) - have)
+        if missing:
+            raise RuntimeError(f"No form with id {', '.join(missing)} in this app. Create it first.")
+
+    def mapping(section, key, value):
+        new[section] = {**(new.get(section) or {}), f"{process_id}::{key}": value}
+
+    for key, form in [("runProcess", start_form_id), *((s["id"], s["form"]) for s in steps)]:
+        if form:
+            mapping("activityForms", key,
+                    {"type": "SINGLE", "formId": form, "disableSaveAsDraft": False, "autoContinue": False})
+    unassigned = []
+    for role in roles:
+        who = assignees.get(role)
+        if not who:
+            unassigned.append(role)
+            continue
+        kind, value = str(who.get("type", "")), str(who.get("value", "")).strip()
+        if kind not in _ASSIGNEES or not value or (kind == "requester" and value != "runProcess" and value not in ids):
+            raise RuntimeError(f"Role '{role}' needs type {', '.join(_ASSIGNEES)} and a value.")
+        mapping("participants", lane[role], {"type": kind, "value": value, "properties": {}})
+    if start_group.strip():
+        mapping("participants", "processStartWhiteList",
+                {"type": "group", "value": start_group.strip(), "properties": {}})
+
+    out = _register_change(app_id, version, process_id, base, new,
+                           f"create process {process_id} ({name})", kind="newprocess")
+    lines = []
+    if unassigned:
+        lines.append(f"WARNING: nobody is assigned to {', '.join(unassigned)}. Assign before people use it.")
+    undeclared = sorted({v for s in steps for r in s["routes"]
+                         for v in re.findall(r"(?<![\w.'\"])([A-Za-z_]\w*)\s*[=!<>]=", r["when"])} - set(variables_all))
+    if undeclared:
+        lines.append(f"WARNING: conditions use {', '.join(undeclared)}, which is not a variable of this process.")
+    for step in steps:
+        paths = "; ".join(f"{r['to']}{' if ' + r['when'] if r['when'] else ' otherwise' if len(step['out']) > 1 else ''}"
+                          for r in step["out"]) or "end"
+        form = f", form {step['form']}" if step["form"] else ", no form"
+        lines.append(f"step: {step['name']} ({step['role']}{form}) -> {paths}")
+    head, rest = out.split("\nnothing has been written", 1)
+    head = head.replace(" / newprocess ", " / new process ")
+    return "\n".join([head, *lines, "nothing has been written" + rest])
+
+
 _CSRF_NAME = re.compile(r'ConnectionManager\.tokenName\s*=\s*"([A-Za-z0-9_-]+)"')
 _CSRF_VALUE = re.compile(r'ConnectionManager\.tokenValue\s*=\s*"([A-Za-z0-9_-]+)"')
 
@@ -1829,7 +2074,8 @@ def apply_change(change_id: str, summary: str = "") -> str:
         raise RuntimeError(f"The {kind} changed in Joget after the preview. Nothing was saved. Run the preview again.")
 
     # Forms keep the plain id as file stem; other kinds are prefixed (ids cannot contain a dot).
-    stem = item_id if kind == "form" else f"{kind}.{item_id}"
+    # A new process is undone by restoring the flow as it was, so it is backed up as a flow.
+    stem = item_id if kind == "form" else f"{'flow' if kind == 'newprocess' else kind}.{item_id}"
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = BACKUP_DIR / app_id / f"{stem}__v{version}__{stamp}.json"
     backup.parent.mkdir(parents=True, exist_ok=True)
@@ -1843,11 +2089,20 @@ def apply_change(change_id: str, summary: str = "") -> str:
         _post_process_save(app_id, version, _mapping_delta(ch["base"], ch["new"]), ch["new"])
     elif kind == "flow":
         _post_process_save(app_id, version, {"xpdl": {}}, ch["new"])
+    elif kind == "newprocess":
+        _post_process_save(app_id, version, {"xpdl": {}, **_mapping_delta(ch["base"], ch["new"])}, ch["new"])
     else:
         _post_save(kind, app_id, version, item_id, ch["new"])
     after = _load(kind, app_id, version, item_id)
     # A redeploy rewrites package details, so for the flow compare steps and routes only.
-    verified = _flow(after) == _flow(ch["new"]) if kind == "flow" else _canon(after) == _canon(ch["new"])
+    if kind == "flow":
+        verified = _flow(after) == _flow(ch["new"])
+    elif kind == "newprocess":
+        added = _mapping_delta(ch["base"], ch["new"])
+        verified = _flow(after) == _flow(ch["new"]) and all(
+            key in (after.get(section) or {}) for section, keys in added.items() for key in keys)
+    else:
+        verified = _canon(after) == _canon(ch["new"])
     _audit(
         {
             "action": f"save_{kind}",

@@ -45,6 +45,10 @@ Values that look like keys or passwords are replaced with `__SECRET_...__` befor
 
 `preview_create` adds an empty app, form, datalist or userview; fill it with the other preview tools. A new app gets version 1. It cannot delete anything, so remove unwanted items in Joget. Not yet tried against a live server.
 
+## New processes
+
+Ask for a process in plain words, for example "create a process Leave Request: the employee submits, the manager approves or sends it back". The agent prepares the whole workflow (steps, roles, forms, branches) and you approve it once. Forms must already exist (the agent can create empty ones first). Tell it which group or user fills each role; an unassigned role gets no tasks. Only human steps are made: add tool steps, emails and deadlines in Joget's builder. Restoring the backup removes the process again.
+
 ## Plugin code
 
 The agent writes Java, XML and similar source files into `~/joget-plugins/<plugin>/` on your machine (change with `JOGET_PLUGIN_DIR`), after you approve the diff. Writing files does not build or upload them, and nothing tests them.

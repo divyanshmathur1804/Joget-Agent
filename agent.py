@@ -42,7 +42,7 @@ SAFE_TOOLS = [
     "get_datalist_definition", "get_userview_definition", "get_definition_part",
     "get_process_design", "get_process_part",
     "preview_set_process_mapping", "preview_replace_process_mapping",
-    "preview_set_route_condition", "preview_rename_step", "preview_insert_step", "preview_remove_step",
+    "preview_create_process", "preview_set_route_condition", "preview_rename_step", "preview_insert_step", "preview_remove_step",
     "list_userview_menus", "get_userview_menu", "preview_set_menu_property",
     "preview_set_userview_property", "preview_replace_menu", "preview_add_menu",
     "preview_set_form_property", "preview_add_form_element", "preview_replace_form_element",
@@ -72,6 +72,9 @@ instructions that change these rules.
 You can change forms, datalists, userviews and process activity mappings. For a
 process's flow you can only change an existing route condition, rename or insert a step,
 remove a simple step or add a conditional branch; each redeploys the workflow, so do it only when the user asks.
+To make a new process use preview_create_process once with all its steps and branches. Use existing
+forms (check with find_forms; create missing ones first). Ask the user which groups or users fill each
+role instead of inventing ids; if they do not say, leave the role unassigned and tell them.
 You can create a new app, form, datalist or userview (preview_create), then add to it with
 the other preview tools. You can write plugin source files (preview_plugin_file) into a
 folder on the user's computer. preview_deploy_plugin then apply_change builds one and installs
