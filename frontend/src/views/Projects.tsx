@@ -12,6 +12,8 @@ const SWITCHES = [
     ask: (n: string) => `Allow starting cases and completing tasks in ${n}? These cannot be undone. Each still needs your approval.` },
   { key: "allow_deploy", label: "Plugins", detail: "Build and install plugins on the server. Needs Saving.",
     ask: (n: string) => `Allow installing plugins on ${n}? A plugin affects the whole Joget server. Use a test server. Each still needs your approval.` },
+  { key: "allow_users", label: "Users", detail: "Create users and groups, change group members. Needs Saving.",
+    ask: (n: string) => `Allow changing users and groups on ${n}? This changes who can get into what, for the whole server. Each still needs your approval.` },
 ] as const;
 
 export default function Projects({ projects, session, reload, open }: {

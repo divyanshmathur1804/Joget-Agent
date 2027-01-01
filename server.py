@@ -62,6 +62,7 @@ if PROJECT_ID and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", PROJECT_ID):
 _BACKUP_ROOT = Path(os.environ.get("JOGET_BACKUP_DIR", str(Path.home() / ".joget-mcp" / "backups")))
 ALLOW_RUN = os.environ.get("JOGET_ALLOW_RUN", "false").lower() == "true"
 ALLOW_DEPLOY = os.environ.get("JOGET_ALLOW_DEPLOY", "false").lower() == "true"
+ALLOW_USERS = os.environ.get("JOGET_ALLOW_USERS", "false").lower() == "true"
 BACKUP_DIR = _BACKUP_ROOT / "_projects" / PROJECT_ID if PROJECT_ID else _BACKUP_ROOT
 PENDING_TTL_SECONDS = 30 * 60
 
@@ -272,6 +273,7 @@ def joget_server_info() -> str:
             "mode": "read-write (forms, datalists, userviews)" if ALLOW_WRITE else "read-only",
             "case_actions": "on" if ALLOW_RUN else "off",
             "plugin_deploy": "on" if ALLOW_DEPLOY else "off",
+            "users_and_groups": "on" if ALLOW_USERS else "off",
             "backup_dir": str(BACKUP_DIR),
             "pending_changes": len(_pending),
         },
@@ -1700,6 +1702,186 @@ def preview_create_process(app_id: str, version: str, process_id: str, name: str
     return "\n".join([head, *lines, "nothing has been written" + rest])
 
 
+# ---- users and groups ----------------------------------------------------------
+# This decides who can get in, so it has its own switch, off by default. Never: passwords,
+# admin accounts or roles, deleting or deactivating. Joget has no custom roles; teams use groups.
+
+_LOGIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,99}")
+_ADMIN_ROLES = ("ROLE_ADMIN", "ROLE_SYSADMIN")
+
+
+def _directory(what: str, **query) -> list[dict]:
+    """Every entry of a directory list ("user" or "group") that matches the query."""
+    items: list[dict] = []
+    query = {k: v for k, v in query.items() if v}
+    for _ in range(MAX_PAGES):
+        body = _request(f"web/json/directory/admin/{what}/list", {**query, "start": len(items), "rows": 500}).json()
+        data = body.get("data") or []
+        data = [data] if isinstance(data, dict) else data
+        items += data
+        if not data or len(items) >= int(body.get("total") or 0):
+            break
+    return items
+
+
+def _user(username: str) -> dict | None:
+    return next((u for u in _directory("user", name=username)
+                 if str(u.get("username", "")).lower() == username.lower()), None)
+
+
+def _group(group_id: str) -> dict | None:
+    return next((g for g in _directory("group") if str(g.get("id", "")).lower() == group_id.lower()), None)
+
+
+def _members(group_id: str) -> set[str]:
+    return {str(u.get("username", "")).lower() for u in _directory("user", groupId=group_id)}
+
+
+def _admins() -> set[str]:
+    return {str(u.get("username", "")).lower() for role in _ADMIN_ROLES for u in _directory("user", roleId=role)}
+
+
+def _users_allowed() -> None:
+    if not ALLOW_USERS:
+        raise RuntimeError("Managing users and groups is turned off (JOGET_ALLOW_USERS).")
+
+
+@tool
+def list_groups(query: str = "") -> str:
+    """List user groups (id and name), optionally those whose name matches query. Use it to
+    find the group ids for process participants and permissions. Read only."""
+    groups = _directory("group", name=query)
+    return json.dumps({"total": len(groups), "groups": [
+        {"id": g.get("id"), "name": g.get("name")} for g in groups[:200]]}, separators=(",", ":"))
+
+
+@tool
+def list_users(query: str = "", group_id: str = "") -> str:
+    """Find users by name, or list the members of a group. Give at least one. Read only."""
+    _users_allowed()
+    if not query.strip() and not group_id.strip():
+        raise RuntimeError("Give a name to search for or a group_id.")
+    users = _directory("user", name=query.strip(), groupId=group_id.strip())
+    # Email addresses are left out: finding a user does not need them.
+    return json.dumps({"total": len(users), "users": [
+        {k: u.get(k) for k in ("username", "firstName", "lastName", "active")} for u in users[:100]
+    ]}, separators=(",", ":"))
+
+
+def _register_directory(item_id: str, note: str, warnings: list[str], details: dict, **change) -> str:
+    lines = [f"target: {urlsplit(BASE_URL).netloc} / users and groups", *(f"WARNING: {w}" for w in warnings)]
+    diff = "\n".join(f"+ {k}: {v}" for k, v in details.items())
+    return _register_local("", "", item_id, "directory", note, lines, diff, **change)
+
+
+@tool
+def preview_create_group(group_id: str, name: str, description: str = "") -> str:
+    """Preview creating a user group. Writes nothing."""
+    _users_allowed()
+    name = " ".join(name.split())
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", group_id) or not name or len(name) > 100:
+        raise RuntimeError("group_id takes letters, numbers, _ . and -; give a name of up to 100 characters.")
+    if _group(group_id):
+        raise RuntimeError(f"Group '{group_id}' already exists.")
+    values = {"id": group_id, "name": name, "description": " ".join(description.split())[:200]}
+    return _register_directory(group_id, f"create group {group_id} ({name})",
+                               ["the agent cannot delete a group once created."], values,
+                               action="group", values=values)
+
+
+@tool
+def preview_create_user(username: str, first_name: str, last_name: str = "", email: str = "") -> str:
+    """Preview creating an ordinary user (ROLE_USER) with no password: the developer sets it in
+    Joget. Use only details the user gave; never invent a person. Writes nothing."""
+    _users_allowed()
+    first_name, last_name, email = (" ".join(v.split()) for v in (first_name, last_name, email))
+    if not _LOGIN.fullmatch(username) or not first_name:
+        raise RuntimeError("Give a username (letters, numbers, _ . - @) and a first name.")
+    if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise RuntimeError("That email address does not look right.")
+    if _user(username):
+        raise RuntimeError(f"User '{username}' already exists.")
+    values = {"username": username, "firstName": first_name, "lastName": last_name, "email": email,
+              "active": "1", "roles": "ROLE_USER"}
+    return _register_directory(
+        username, f"create user {username}",
+        ["NO PASSWORD is set: set one in Joget (Users, then this user, Edit) before they can sign in.",
+         "the agent cannot delete or deactivate a user once created."],
+        values, action="user", values=values)
+
+
+@tool
+def preview_group_members(group_id: str, usernames: str, action: str = "add") -> str:
+    """Preview adding users to a group, or removing them. usernames: comma separated.
+    action: add or remove. Administrator accounts are refused. Writes nothing."""
+    _users_allowed()
+    names = list(dict.fromkeys(n.strip() for n in usernames.split(",") if n.strip()))
+    if action not in ("add", "remove") or not 1 <= len(names) <= 50 or not all(map(_LOGIN.fullmatch, names)):
+        raise RuntimeError("action is add or remove, with 1 to 50 usernames separated by commas.")
+    group = _group(group_id)
+    if not group:
+        raise RuntimeError(f"No group '{group_id}'. Use list_groups.")
+    group_id = str(group["id"])
+    admins, members, people = _admins(), _members(group_id), []
+    for name in names:
+        user = _user(name)
+        if not user:
+            raise RuntimeError(f"No user '{name}'.")
+        login = str(user["username"])
+        if login.lower() in admins:
+            raise RuntimeError(f"'{login}' is an administrator account. Change its groups in Joget yourself.")
+        if (login.lower() in members) == (action == "add"):
+            raise RuntimeError(f"'{login}' is {'already' if action == 'add' else 'not'} in {group_id}.")
+        people.append({"id": str(user.get("id") or login), "username": login})
+    warnings = ["group members get every task, page and form permission given to the group."
+                if action == "add" else "they LOSE the tasks and access that depend on this group."]
+    if any(p["username"].lower() == USERNAME.lower() for p in people):
+        warnings.append(f"this includes your own login ({USERNAME}).")
+    details = {"group": f"{group.get('name')} ({group_id})", f"{action}": ", ".join(p["username"] for p in people)}
+    return _register_directory(group_id, f"{action} {details[action]} {'to' if action == 'add' else 'from'} group {group_id}",
+                               warnings, details, action=action, group_id=group_id, people=people)
+
+
+def _apply_directory(ch: dict) -> tuple[bool, str]:
+    _users_allowed()
+    action = ch["action"]
+    if action == "group":
+        if _group(ch["item_id"]):
+            raise RuntimeError(f"Group '{ch['item_id']}' now exists. Nothing was created.")
+        path, data = "group/submit/create", ch["values"]
+    elif action == "user":
+        if _user(ch["item_id"]):
+            raise RuntimeError(f"User '{ch['item_id']}' now exists. Nothing was created.")
+        path, data = "user/submit/create", ch["values"]
+    else:
+        admins = _admins()
+        if any(p["username"].lower() in admins for p in ch["people"]):
+            raise RuntimeError("One of these is now an administrator account. Nothing was changed.")
+        verb = "assign/submit" if action == "add" else "unassign"
+        path = f"group/{ch['group_id']}/user/{verb}"
+        data = {"ids": ",".join(p["id"] for p in ch["people"])}
+    parts = urlsplit(BASE_URL)
+    page = f"{BASE_URL}/web/console/home"
+    headers = {"Origin": f"{parts.scheme}://{parts.netloc}", "Referer": page}
+    with httpx.Client(auth=(USERNAME, PASSWORD), verify=VERIFY_TLS, timeout=120, follow_redirects=False) as client:
+        r = _send(client, f"{BASE_URL}/web/console/directory/{path}", page, headers, data=data)
+    if r.status_code == 404:
+        raise RuntimeError("Joget refused: it may take users from an external directory (LDAP or SSO).")
+    if r.status_code >= 300:
+        raise RuntimeError(f"Joget returned HTTP {r.status_code}. Your Joget login may not be an administrator.")
+    if action == "group":
+        done = _group(ch["item_id"]) is not None
+    elif action == "user":
+        done = _user(ch["item_id"]) is not None
+    else:
+        members = _members(ch["group_id"])
+        done = all((p["username"].lower() in members) == (action == "add") for p in ch["people"])
+    if not done:
+        raise RuntimeError("Joget answered, but the change is not there. It may have refused the details; "
+                           "check them in Joget.")
+    return True, ch["note"]
+
+
 _CSRF_NAME = re.compile(r'ConnectionManager\.tokenName\s*=\s*"([A-Za-z0-9_-]+)"')
 _CSRF_VALUE = re.compile(r'ConnectionManager\.tokenValue\s*=\s*"([A-Za-z0-9_-]+)"')
 
@@ -2060,8 +2242,9 @@ def apply_change(change_id: str, summary: str = "") -> str:
         del _pending[change_id]
         raise RuntimeError("This change expired. Run the preview again.")
     kind, app_id, version, item_id = ch["kind"], ch["app_id"], ch["version"], ch["item_id"]
-    if kind in ("create", "plugin", "deploy"):
-        verified, where = {"create": _apply_create, "plugin": _apply_plugin, "deploy": _apply_deploy}[kind](ch)
+    if kind in ("create", "plugin", "deploy", "directory"):
+        verified, where = {"create": _apply_create, "plugin": _apply_plugin, "deploy": _apply_deploy,
+                           "directory": _apply_directory}[kind](ch)
         _audit({"action": f"save_{kind}", "app": app_id, "version": version, "item": item_id,
                 "change": mask.hide(ch["note"]), "summary": " ".join(str(summary).split())[:200],
                 "verified": verified})

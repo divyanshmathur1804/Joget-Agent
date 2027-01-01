@@ -49,6 +49,7 @@ def project_settings(base: dict, form: dict, user_id: int) -> dict:
         JOGET_ALLOW_WRITE="true" if form.get("allow_write") is True else "false",
         JOGET_ALLOW_RUN="true" if form.get("allow_run") is True else "false",
         JOGET_ALLOW_DEPLOY="true" if form.get("allow_deploy") is True else "false",
+        JOGET_ALLOW_USERS="true" if form.get("allow_users") is True else "false",
         # Same account, URL and login -> same backups folder.
         JOGET_PROJECT_ID=hashlib.sha256(f"{user_id}\n{url}\n{username}".encode()).hexdigest()[:16],
     )
@@ -455,6 +456,8 @@ async def project(request):
             store.set_allow_run(user_id, project_id, data["allow_run"] is True)
         if "allow_deploy" in data:
             store.set_allow_deploy(user_id, project_id, data["allow_deploy"] is True)
+        if "allow_users" in data:
+            store.set_allow_users(user_id, project_id, data["allow_users"] is True)
         return JSONResponse({"ok": True})
     user_id, project_id = current_user(request), request.path_params["project_id"]
     try:

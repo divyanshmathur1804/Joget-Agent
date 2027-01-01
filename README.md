@@ -49,6 +49,10 @@ Values that look like keys or passwords are replaced with `__SECRET_...__` befor
 
 Ask for a process in plain words, for example "create a process Leave Request: the employee submits, the manager approves or sends it back". The agent prepares the whole workflow (steps, roles, forms, branches) and you approve it once. Forms must already exist (the agent can create empty ones first). Tell it which group or user fills each role; an unassigned role gets no tasks. Only human steps are made: add tool steps, emails and deadlines in Joget's builder. Restoring the backup removes the process again.
 
+## Users and groups
+
+Turn on the **Users** switch (`JOGET_ALLOW_USERS=true`), with **Saving**, and ask for example "create group LEAVE_CHECKER and add ravi and neha". The agent can create groups and ordinary users and add or remove group members, each after approval. It never sets passwords (set them in Joget), gives admin rights, deletes or deactivates anyone, or touches administrator accounts. Joget has no custom roles: use groups. User names are sent to the AI provider when you search for them. It needs a Joget administrator login and does not work when users come from LDAP or SSO.
+
 ## Plugin code
 
 The agent writes Java, XML and similar source files into `~/joget-plugins/<plugin>/` on your machine (change with `JOGET_PLUGIN_DIR`), after you approve the diff. Writing files does not build or upload them, and nothing tests them.

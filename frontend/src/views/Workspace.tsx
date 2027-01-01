@@ -114,6 +114,7 @@ export default function Workspace({ project, projects, session, jiraOn, open, go
           <i className={project.allow_write ? "on" : ""}>Saving {project.allow_write ? "on" : "off"}</i>
           <i className={project.allow_run ? "on" : ""}>Cases {project.allow_run ? "on" : "off"}</i>
           <i className={project.allow_deploy ? "on" : ""}>Plugins {project.allow_deploy ? "on" : "off"}</i>
+          <i className={project.allow_users ? "on" : ""}>Users {project.allow_users ? "on" : "off"}</i>
         </span>
         <button className="btn small" onClick={() => setNotes(true)}><NotebookPen size={14} />Notes</button>
       </header>

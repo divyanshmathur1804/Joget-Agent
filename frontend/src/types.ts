@@ -1,6 +1,6 @@
 export interface Project {
   id: number; name: string; url: string; username: string;
-  allow_write: boolean; allow_run: boolean; allow_deploy: boolean;
+  allow_write: boolean; allow_run: boolean; allow_deploy: boolean; allow_users: boolean;
 }
 
 export type Status = "running" | "waiting" | "saved" | "done" | "declined" | "failed" | "stopped";
