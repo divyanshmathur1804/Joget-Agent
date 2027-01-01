@@ -53,6 +53,10 @@ Ask for a process in plain words, for example "create a process Leave Request: t
 
 Turn on the **Users** switch (`JOGET_ALLOW_USERS=true`), with **Saving**, and ask for example "create group LEAVE_CHECKER and add ravi and neha". The agent can create groups and ordinary users and add or remove group members, each after approval. It never sets passwords (set them in Joget), gives admin rights, deletes or deactivates anyone, or touches administrator accounts. Joget has no custom roles: use groups. User names are sent to the AI provider when you search for them. It needs a Joget administrator login and does not work when users come from LDAP or SSO.
 
+## BeanShell scripts
+
+The agent can add or change BeanShell binders in forms (and scripts elsewhere in a definition). The approval shows a warning and the script line by line. This code runs on your Joget server and the agent cannot test it: review it, and try the form on a test server.
+
 ## Plugin code
 
 The agent writes Java, XML and similar source files into `~/joget-plugins/<plugin>/` on your machine (change with `JOGET_PLUGIN_DIR`), after you approve the diff. Writing files does not build or upload them, and nothing tests them.

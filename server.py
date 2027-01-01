@@ -732,6 +732,85 @@ def preview_replace_api(app_id: str, version: str, api_id: str, definition: str)
 
 
 
+# ---- scripts inside definitions ------------------------------------------------
+# BeanShell binders, tools and permissions are code that runs on the Joget server. As one
+# JSON string nobody can review it, so show changed scripts line by line.
+
+SCRIPT_DIFF_LIMIT = 600
+
+
+def _scripts(node: Any, trail: tuple = (), found: dict | None = None) -> dict:
+    """{where: holder} for every dict below node that has a non-empty "script"."""
+    found = {} if found is None else found
+    if isinstance(node, dict):
+        if isinstance(node.get("script"), str) and node["script"].strip():
+            where = base_where = " / ".join(trail) or "definition"
+            number = 1
+            while where in found:
+                number += 1
+                where = f"{base_where} #{number}"
+            found[where] = node
+        for key, value in node.items():
+            _scripts(value, trail if key in ("properties", "elements") else (*trail, str(key)), found)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            props = value.get("properties") if isinstance(value, dict) else None
+            name = (props or {}).get("id") or (value.get("id") or value.get("-Id") if isinstance(value, dict) else None)
+            _scripts(value, (*trail, str(name or index)), found)
+    return found
+
+
+def _kind_of(holder: dict, where: str, root: dict) -> str:
+    """"BeanShell script" or "script", from the class of the plugin that holds it."""
+    def classes(node):
+        if isinstance(node, dict):
+            if node.get("properties") is holder or node is holder:
+                yield f"{node.get('className', '')} {node.get('value', '')}"
+            for value in node.values():
+                yield from classes(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from classes(value)
+    return "BeanShell script" if "beanshell" in " ".join(classes(root)).lower() else "script"
+
+
+def _script_changes(base: Any, new: Any) -> tuple[list[str], list[str], Any, Any]:
+    """Warnings, a readable diff, and copies of base and new with those scripts taken out."""
+    base, new = copy.deepcopy(base), copy.deepcopy(new)
+    old_at, new_at = _scripts(base), _scripts(new)
+    warnings, lines, replaced = [], [], []
+    for where in sorted(set(old_at) | set(new_at)):
+        holder_old, holder_new = old_at.get(where), new_at.get(where)
+        before = holder_old["script"] if holder_old else ""
+        after = holder_new["script"] if holder_new else ""
+        if before == after:
+            continue
+        kind = _kind_of(holder_new or holder_old, where, new if holder_new else base)
+        verb = "ADDED" if not before else "REMOVED" if not after else "CHANGED"
+        tail = "" if verb == "REMOVED" else " It runs on your Joget server and has not been tested."
+        warnings.append(f"{kind} {verb} at {where}.{tail}")
+        lines.append(f"@@ {kind} at {where} @@")
+        for line in difflib.ndiff(before.splitlines(), after.splitlines()) if before and after else (
+                f"{'+' if after else '-'} {text}" for text in (after or before).splitlines()):
+            if not line.startswith("?"):
+                lines.append(line)
+        replaced += [h for h in (holder_old, holder_new) if h]
+    for holder in replaced:
+        holder["script"] = "(script, shown line by line above)"
+    # Keep only changed lines and three around them.
+    keep = {j for i, line in enumerate(lines) if not line.startswith("  ") for j in range(i - 3, i + 4)}
+    shown, skipping = [], False
+    for i, line in enumerate(lines):
+        if i in keep:
+            shown.append(line)
+        elif not skipping:
+            shown.append("@@ unchanged lines @@")
+        skipping = i not in keep
+    if len(shown) > SCRIPT_DIFF_LIMIT:
+        shown = shown[:SCRIPT_DIFF_LIMIT] + [f"... {len(shown) - SCRIPT_DIFF_LIMIT} more diff lines not shown"]
+    return warnings, shown, base, new
+
+
 def _register_change(
     app_id: str, version: str, item_id: str, base: dict, new: dict, note: str, kind: str = "form"
 ) -> str:
@@ -741,6 +820,8 @@ def _register_change(
     for key in [k for k, v in _pending.items() if now - v["created"] > PENDING_TTL_SECONDS]:
         del _pending[key]
     warnings = _CHECKS[kind](new, item_id, base)
+    script_warnings, script_diff, shown_base, shown_new = _script_changes(base, new)
+    warnings = [*warnings, *script_warnings]
     change_id = uuid.uuid4().hex[:8]
     _pending[change_id] = {
         "created": now,
@@ -757,7 +838,10 @@ def _register_change(
     out += [f"WARNING: {w}" for w in warnings]
     out.append("nothing has been written. Review the diff, then call apply_change with this id.")
     out.append("")
-    out.append(_diff(base, new))
+    rest = _diff(shown_base, shown_new)
+    out += script_diff
+    if not script_diff or rest != "(no changes)":
+        out.append(rest)
     return "\n".join(out)
 
 
